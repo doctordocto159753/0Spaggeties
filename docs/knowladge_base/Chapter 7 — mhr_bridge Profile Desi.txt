@@ -1,0 +1,1465 @@
+Chapter 7 — mhr_bridge Profile Design and Implementation
+7.1 Purpose of This Chapter
+
+This chapter defines the mhr_bridge profile.
+
+This is the profile that preserves the core identity of mhr-cfw-main: Google-fronted connectivity, Apps Script relay behavior, Cloudflare Worker acceleration, direct Google/SNI routing, deployment rotation, SNI pool testing, and local HTTP/SOCKS entrypoints.
+
+The objective is not to copy mhr-cfw-main line-by-line. The objective is to preserve its connection model and strategy inside the Falafel runtime.
+
+The key decision is:
+
+mhr_bridge must be authentic to mhr-cfw-main, but implemented as a Falafel-native profile.Runtime using transport.StreamDialer.
+
+The original mhr model is not simply “send traffic to Apps Script.” Its core behavior includes a local HTTP/SOCKS proxy, TLS to a Google IP, a visible front SNI such as www.google.com, an encrypted HTTP Host header for script.google.com, Apps Script deployment IDs, direct routing for Google-owned domains, Cloudflare Worker-assisted mode, SNI scanning, and separate handling for raw TCP/Telegram-like traffic. The guide explicitly describes this separation between TLS SNI and inner HTTP Host routing.
+
+7.2 Design Position in the Product
+
+mhr_bridge sits beside the existing profiles:
+
+postchiha
+reality_server
+mhr_bridge
+cdn_finalizer
+
+It must not replace Postchiha.
+
+It must not replace Reality.
+
+It must not become TeleBridge.
+
+It must not become cdn_finalizer.
+
+It is a profile focused on mhr-style Google/AppScript/Worker connectivity.
+
+The runtime position is:
+
+HTTP CONNECT Gateway ┐
+                     ├── transport.StreamDialer
+SOCKS5 Gateway       ┘
+                            ↓
+                    profile/mhrbridge.Runtime
+                            ↓
+                    mhrbridge.Router
+                            ↓
+     Direct Google | Legacy GAS JSON | Bootstrap Worker | Direct Worker
+
+The gateway remains profile-neutral. All mhr-specific routing decisions happen inside mhrbridge.
+
+7.3 mhr_bridge Core Identity
+
+The mhr_bridge profile must preserve these mhr-cfw concepts:
+
+Local proxy entry through HTTP proxy and SOCKS5.
+
+Google IP selection.
+
+Front SNI domain.
+
+Apps Script Host header.
+
+Apps Script deployment ID or deployment ID pool.
+
+Auth key.
+
+Script rotation.
+
+Quota/cooldown behavior.
+
+Direct mode for Google-owned or configured hosts.
+
+SNI pool.
+
+SNI testing.
+
+Optional IP scanning.
+
+Cloudflare Worker-assisted mode.
+
+Legacy Apps Script JSON relay mode.
+
+Request/response limitations of Apps Script.
+
+Separate handling for raw TCP and opaque streams.
+
+The guide states that direct mode is used to reach Google/YouTube and other configured fronting groups without Apps Script, while Apps Script deployment is used for relay behavior. It also documents google_ip, front_domain, script_id, auth_key, scan-ips, and test-sni as normal operational concepts.
+
+Therefore, mhr_bridge must not be reduced to a generic worker_url profile. It needs its own vocabulary.
+
+7.4 Supported Modes
+
+The profile should support four modes.
+
+legacy_gas_json
+direct_google
+bootstrap_worker
+direct_worker
+7.4.1 legacy_gas_json
+
+This mode preserves the original Apps Script request/response relay behavior.
+
+Use it for ordinary HTTP/HTTPS flows where the Apps Script relay model is valid.
+
+It may require MITM for full HTTPS request reconstruction, depending on how legacy compatibility is implemented.
+
+It is not a raw TCP stream mode.
+
+7.4.2 direct_google
+
+This mode preserves mhr’s direct SNI-rewrite strategy for Google-owned and explicitly configured hosts.
+
+It connects to a configured Google IP using a front SNI such as www.google.com, while routing selected hosts without Apps Script to avoid Apps Script quota and User-Agent limitations. The guide explicitly says Google-owned domains can use the direct tunnel without Apps Script.
+
+7.4.3 bootstrap_worker
+
+This mode uses Apps Script as a control-plane bootstrap component and Worker as the stronger data-plane path.
+
+Apps Script may provide a ticket, prove reachability, help select a deployment, or validate auth.
+
+The actual stream should move through the Worker path when streaming is needed.
+
+7.4.4 direct_worker
+
+This mode connects directly to the enhanced Worker path without Apps Script bootstrap.
+
+It should be used when the Worker endpoint is directly reachable and the user has already configured endpoint, secret, and domain values.
+
+7.5 Critical Constraint: Apps Script Is Not a Universal Stream Engine
+
+This must be explicit in the design.
+
+Apps Script can handle HTTP request/response relay behavior. It cannot be treated as a generic full-duplex transport for every protocol.
+
+The mhr guide states that Apps Script understands HTTP request/response, and that non-HTTP protocols such as MTProto, IMAP, SSH, and raw TCP cannot pass through it as real tunneled streams without another component. It recommends upstream SOCKS5/Xray for raw TCP cases.
+
+Therefore:
+
+HTTP/HTTPS legacy relay may use Apps Script.
+
+Google-owned direct traffic should bypass Apps Script.
+
+Worker streaming should carry stream-oriented data where supported.
+
+Telegram/raw TCP should be routed to TeleBridge, upstream SOCKS5, Reality, or a dedicated stream-capable finalizer path.
+
+Do not fake raw TCP support by sending arbitrary byte streams into the legacy GAS JSON relay.
+
+7.6 Package Layout
+
+Create:
+
+internal/profile/mhrbridge/
+  factory.go
+  runtime.go
+  descriptor.go
+  health.go
+
+internal/mhrbridge/
+  dialer.go
+  router.go
+  classifier.go
+
+  gas/
+    client.go
+    request.go
+    response.go
+    script_pool.go
+    cooldown.go
+    legacy_json.go
+    bootstrap.go
+
+  direct/
+    dialer.go
+    sni_pool.go
+    host_policy.go
+    scanner.go
+
+  worker/
+    client.go
+    endpoint.go
+    pool.go
+    bootstrap.go
+    stream.go
+    frames.go
+    health.go
+
+  mitm/
+    ca.go
+    cert_cache.go
+    legacy_https.go
+
+  diagnostics/
+    test_gas.go
+    test_worker.go
+    test_sni.go
+    scan_ips.go
+
+The profile wrapper lives in internal/profile/mhrbridge.
+
+The actual implementation lives in internal/mhrbridge.
+
+This keeps the same pattern as Postchiha and Reality: profile package is runtime glue; implementation package owns the protocol.
+
+7.7 Runtime Wrapper
+
+The profile runtime should look like this:
+
+type Runtime struct {
+    cfg    config.MHRBridgeProfile
+    dialer *mhrbridge.Dialer
+
+    health *HealthTracker
+
+    mu      sync.RWMutex
+    started bool
+    closed  bool
+}
+
+Contract:
+
+func (r *Runtime) Name() string {
+    return string(config.ProfileMHRBridge)
+}
+
+func (r *Runtime) Start(ctx context.Context) error {
+    r.mu.Lock()
+    defer r.mu.Unlock()
+
+    if r.closed {
+        return profile.ErrClosed
+    }
+
+    if err := r.dialer.Start(ctx); err != nil {
+        return err
+    }
+
+    r.started = true
+    return nil
+}
+
+func (r *Runtime) Stop(ctx context.Context) error {
+    r.mu.Lock()
+    if r.closed {
+        r.mu.Unlock()
+        return nil
+    }
+    r.closed = true
+    d := r.dialer
+    r.mu.Unlock()
+
+    if d != nil {
+        return d.Close()
+    }
+    return nil
+}
+
+func (r *Runtime) Dialer() transport.StreamDialer {
+    return r.dialer
+}
+
+Start should start background health loops only when necessary.
+
+It should not open a user stream.
+
+It may prewarm pools if enabled.
+
+7.8 Factory
+
+The factory resolves config, validates secrets, builds clients, and returns the runtime.
+
+type Factory struct{}
+
+func (Factory) Name() config.ProfileName {
+    return config.ProfileMHRBridge
+}
+
+func (Factory) Build(ctx context.Context, deps profile.BuildDeps) (profile.Runtime, error) {
+    cfg := deps.Config.Profiles.MHRBridge
+
+    secretSet, err := loadMHRSecrets(cfg)
+    if err != nil {
+        return nil, err
+    }
+
+    opts, err := mhrbridge.BuildOptions(cfg, secretSet, deps.Logger)
+    if err != nil {
+        return nil, err
+    }
+
+    dialer, err := mhrbridge.NewDialer(opts)
+    if err != nil {
+        return nil, err
+    }
+
+    return &Runtime{
+        cfg:    cfg,
+        dialer: dialer,
+        health: NewHealthTracker(),
+    }, nil
+}
+
+The factory must not implement protocol behavior. It only builds objects.
+
+7.9 Main Dialer
+
+mhrbridge.Dialer implements transport.StreamDialer.
+
+type Dialer struct {
+    router *Router
+
+    gasClient    *gas.Client
+    directDialer *direct.Dialer
+    workerClient *worker.Client
+
+    health *HealthTracker
+
+    ctx    context.Context
+    cancel context.CancelFunc
+    wg     sync.WaitGroup
+}
+
+func (d *Dialer) DialStream(ctx context.Context, target transport.Target) (io.ReadWriteCloser, error) {
+    decision, err := d.router.Route(ctx, target)
+    if err != nil {
+        return nil, err
+    }
+
+    switch decision.Path {
+    case PathDirectGoogle:
+        return d.directDialer.DialStream(ctx, target, decision)
+    case PathLegacyGAS:
+        return d.gasClient.DialLegacy(ctx, target, decision)
+    case PathBootstrapWorker:
+        return d.workerClient.DialViaBootstrap(ctx, target, decision)
+    case PathDirectWorker:
+        return d.workerClient.DialDirect(ctx, target, decision)
+    case PathUnsupportedOpaque:
+        return nil, ErrOpaqueStreamRequiresTeleBridge
+    default:
+        return nil, ErrNoRoute
+    }
+}
+
+The dialer chooses the path, but does not know about local HTTP CONNECT or SOCKS5 parsing. That remains gateway work.
+
+7.10 Router and Classifier
+
+The router decides which mhr path should be used.
+
+type Router struct {
+    mode       Mode
+    classifier *Classifier
+    policy     Policy
+}
+
+type RouteDecision struct {
+    Path       Path
+    Reason     string
+    Target     transport.Target
+    IsOpaque   bool
+    RequiresMITM bool
+    EndpointHint string
+}
+
+Path enum:
+
+type Path string
+
+const (
+    PathDirectGoogle      Path = "direct_google"
+    PathLegacyGAS         Path = "legacy_gas"
+    PathBootstrapWorker   Path = "bootstrap_worker"
+    PathDirectWorker      Path = "direct_worker"
+    PathUnsupportedOpaque Path = "unsupported_opaque"
+)
+
+Classifier responsibilities:
+
+Detect Google-owned/direct hosts.
+
+Detect configured direct hosts.
+
+Detect HTTPS CONNECT traffic by port and ingress.
+
+Detect likely raw TCP from SOCKS5.
+
+Detect WebSocket/Upgrade limitations in legacy mode.
+
+Detect whether the selected mode can carry the stream.
+
+Rules:
+
+If host is in direct list, choose direct_google.
+
+If mode is legacy_gas_json and target is compatible HTTP/HTTPS, choose legacy_gas.
+
+If mode is bootstrap_worker, choose Worker after successful bootstrap.
+
+If mode is direct_worker, choose direct Worker.
+
+If ingress is SOCKS5 and target is raw TCP-like, do not silently push it into GAS JSON.
+
+7.11 Direct Google Dialer
+
+The direct dialer preserves mhr’s direct SNI-rewrite behavior.
+
+Input:
+
+google_ip
+
+front_domain
+
+sni_hosts
+
+hosts
+
+verify_ssl
+
+The guide describes direct mode as a way to reach Google/YouTube and other configured hosts through SNI rewrite without Apps Script; it also describes test-sni as an operational diagnostic.
+
+Behavior:
+
+Connect TCP to google_ip:443.
+
+Set TLS ServerName to selected SNI host.
+
+Use Host/SNI semantics according to direct route.
+
+Preserve original Host where required by the HTTP client.
+
+Do not use Apps Script.
+
+Do not consume Apps Script quota.
+
+Keep connection pooling.
+
+Support SNI rotation.
+
+Expose test-sni.
+
+Expose scan-ips.
+
+Implementation skeleton:
+
+type DirectDialer struct {
+    ips      *EndpointPool
+    sniPool  *SNIPool
+    hosts    HostPolicy
+    client   *http.Client
+}
+
+func (d *DirectDialer) DialStream(ctx context.Context, target transport.Target, decision RouteDecision) (io.ReadWriteCloser, error) {
+    if !d.hosts.Allows(target.Host) {
+        return nil, ErrDirectHostDenied
+    }
+
+    // For CONNECT tunnel compatibility, return a stream created through a TLS dial path.
+    // For ordinary HTTP direct forwarding, use the profile-specific legacy/direct HTTP path.
+}
+
+Direct mode must be carefully implemented because the gateway’s StreamDialer expects an io.ReadWriteCloser. For direct HTTPS CONNECT, the dialer can establish a TCP/TLS stream to the target edge when the path is stream-compatible. For legacy HTTP request rewriting, the mode belongs in the HTTP proxy/MITM layer, not the raw gateway.
+
+7.12 SNI Pool
+
+The SNI pool must support:
+
+Default list.
+
+User-configured list.
+
+Health state.
+
+Test result.
+
+Rotation.
+
+Trim-to-working.
+
+The guide says mhr rotates among {www, mail, drive, docs, calendar}.google.com by default and exposes a UI/CLI workflow to test all SNI entries and keep only working ones.
+
+Suggested type:
+
+type SNIPool struct {
+    hosts []SNIEntry
+    idx   atomic.Uint64
+}
+
+type SNIEntry struct {
+    Host      string
+    Enabled   bool
+    LastOK    time.Time
+    LastError string
+}
+
+Selection:
+
+func (p *SNIPool) Pick() string {
+    n := len(p.hosts)
+    if n == 0 {
+        return "www.google.com"
+    }
+    start := int(p.idx.Add(1) % uint64(n))
+    for i := 0; i < n; i++ {
+        e := p.hosts[(start+i)%n]
+        if e.Enabled {
+            return e.Host
+        }
+    }
+    return p.hosts[start].Host
+}
+7.13 GAS Client
+
+The GAS client implements Apps Script request/response behavior.
+
+It must preserve the mhr core split:
+
+TCP/TLS connects to Google IP.
+
+TLS SNI is the front domain.
+
+HTTP Host inside TLS is script.google.com.
+
+Deployment ID selects Apps Script web app.
+
+Auth key authenticates requests.
+
+Important fields:
+
+google_ip
+
+front_domain
+
+gas_host
+
+script_ids
+
+auth_key
+
+request_timeout
+
+connect_timeout
+
+verify_ssl
+
+The guide’s config reference includes script_id, auth_key, google_ip, front_domain, HTTP proxy port, SOCKS5 port, and SSL verification. It also documents that script_id can be a list/array for rotation.
+
+7.13.1 Script Pool
+
+Script pool:
+
+type ScriptPool struct {
+    scripts []ScriptEntry
+    idx     atomic.Uint64
+    mu      sync.RWMutex
+}
+
+type ScriptEntry struct {
+    ID             string
+    Enabled        bool
+    CooldownUntil  time.Time
+    LastStatus     int
+    LastError      string
+    SuccessCount   atomic.Uint64
+    FailureCount   atomic.Uint64
+}
+
+Selection:
+
+Round-robin among enabled scripts not in cooldown.
+
+On 429/quota/auth failure, report failure.
+
+On success, clear transient failure state.
+
+Cooldown rules:
+
+429 → cooldown 10 minutes by default.
+
+Quota-like body → cooldown 10 minutes.
+
+403 auth failure → mark hard failed until config reload.
+
+Network timeout → short cooldown, e.g. 30 seconds.
+
+5xx → exponential cooldown, bounded.
+
+The guide documents multi-script rotation and blacklist/cooldown behavior after 429/quota-style failures.
+
+7.13.2 Legacy JSON Relay
+
+Legacy request format should be compatible with the mhr Apps Script relay.
+
+Suggested internal request:
+
+type GASRequest struct {
+    AuthKey string              `json:"auth_key"`
+    Method  string              `json:"method"`
+    URL     string              `json:"url"`
+    Headers map[string][]string `json:"headers"`
+    Body    string              `json:"body,omitempty"`
+    IsBase64 bool               `json:"is_base64,omitempty"`
+}
+
+Suggested response:
+
+type GASResponse struct {
+    Status  int                 `json:"status"`
+    Headers map[string][]string `json:"headers"`
+    Body    string              `json:"body"`
+    IsBase64 bool               `json:"is_base64,omitempty"`
+}
+
+Rules:
+
+Strip hop-by-hop headers.
+
+Strip or normalize Brotli when unsupported.
+
+Cap request body size.
+
+Cap response body size.
+
+Preserve gzip handling where supported.
+
+Handle /exec redirect to googleusercontent.com if needed.
+
+Do not use this path for opaque raw TCP.
+
+The mhr guide lists header filtering, Brotli removal, gzip handling, Apps Script redirect handling, response caching, and request coalescing as implemented behavior.
+
+7.14 MITM Boundary
+
+MITM belongs only to legacy Apps Script HTTP/HTTPS compatibility.
+
+It must not be required for:
+
+direct_worker
+
+bootstrap_worker stream mode.
+
+cdn_finalizer.
+
+TeleBridge.
+
+Reality.
+
+Postchiha.
+
+Rules:
+
+MITM must be explicit.
+
+GUI must warn before enabling it.
+
+CA key remains local.
+
+CA key must never be logged.
+
+Generated cert cache must be local.
+
+MITM should be implemented under:
+
+internal/mhrbridge/mitm
+
+Do not pollute core gateway with MITM.
+
+The gateway accepts CONNECT. The mhr legacy profile may choose to terminate and reconstruct HTTPS only when configured for legacy compatibility.
+
+7.15 Worker Client
+
+Worker mode is the stronger path for lower-latency and stream-capable behavior.
+
+The mhr guide describes a Cloudflare Worker variant where Apps Script becomes a thin relay and actual fetch work is delegated to a Worker. It notes the latency benefit but also notes tradeoffs and that it does not reduce Apps Script UrlFetchApp quota if the client still sends single-URL requests.
+
+Our design must improve the separation:
+
+Apps Script may bootstrap.
+
+Worker may stream.
+
+Worker should remain thin.
+
+Heavy session state should not live in Worker unless a Durable Object or finalizer is intentionally introduced.
+
+7.15.1 Worker Endpoint
+type Endpoint struct {
+    Name          string
+    HealthURL     string
+    StreamURL     string
+    BootstrapURL  string
+    LegacyURL     string
+
+    DialAddr      string
+    TLSServerName string
+    HTTPAuthority string
+
+    Weight        int
+    QuotaGroup    string
+}
+
+Do not merge DialAddr, TLSServerName, and HTTPAuthority.
+
+The same endpoint may need one TCP destination, another TLS SNI, and another HTTP Host/Authority.
+
+7.15.2 Worker Pool
+type Pool struct {
+    endpoints []EndpointState
+    strategy  Strategy
+    idx       atomic.Uint64
+}
+
+type EndpointState struct {
+    Endpoint Endpoint
+    Healthy  atomic.Bool
+    Score    atomic.Int64
+    CooldownUntil atomic.Int64
+}
+
+Strategies:
+
+failover
+
+weighted_round_robin
+
+health_aware
+
+parallel_first_success
+
+Default for MVP: health_aware.
+
+7.15.3 Bootstrap Worker Flow
+1. Gateway receives local stream.
+2. mhrbridge router selects bootstrap_worker.
+3. GAS client obtains bootstrap ticket or validates deployment.
+4. Worker client opens stream endpoint with ticket.
+5. Worker validates ticket/secret.
+6. Stream is established.
+7. Existing Falafel Pump carries bytes.
+
+Apps Script should not carry the stream. It only participates in the control-plane portion.
+
+7.15.4 Direct Worker Flow
+1. Gateway receives local stream.
+2. Router selects direct_worker.
+3. Worker pool selects endpoint.
+4. Client opens Worker stream directly.
+5. Worker validates request.
+6. Stream is established.
+7. Existing Falafel Pump carries bytes.
+7.16 Worker Stream Protocol
+
+For MVP, use a framed binary protocol.
+
+Frame header:
+
+type FrameHeader struct {
+    Version  uint8
+    Type     uint8
+    Flags    uint16
+    StreamID uint32
+    Length   uint32
+}
+
+Frame types:
+
+OPEN
+DATA
+CLOSE
+RESET
+PING
+PONG
+ERROR
+
+MVP can start with one stream per HTTP request if multiplexing is too risky.
+
+Do not implement multiplexing first unless tests are already available.
+
+Recommended phases:
+
+Phase 1: one stream per Worker request.
+
+Phase 2: persistent channel.
+
+Phase 3: multiplexing.
+
+This avoids building an unstable custom transport too early.
+
+7.17 Crypto and Envelope
+
+mhr_bridge needs a simple envelope for Worker/bootstrap metadata.
+
+This is separate from Postchiha’s two-layer envelope.
+
+Do not reuse Postchiha’s envelope unless the semantics match.
+
+Suggested route metadata:
+
+type RouteMeta struct {
+    Version    int    `json:"v"`
+    SessionID  string `json:"sid"`
+    TargetHost string `json:"th"`
+    TargetPort int    `json:"tp"`
+    IssuedAt   int64  `json:"iat"`
+    ExpiresAt  int64  `json:"exp"`
+    NonceID    string `json:"nonce"`
+    Mode       string `json:"mode"`
+}
+
+Envelope rules:
+
+AEAD required.
+
+Nonce unique.
+
+TTL required.
+
+Replay cache required.
+
+Key ID supported.
+
+No raw target host in logs.
+
+Big Worm’s prototype uses AES-GCM, random nonce, timestamped routing metadata, and single-allocation sealing ideas. Those implementation ideas are useful, but production must add explicit expiry, key ID, and replay cache.
+
+7.18 Edge Scanner and Endpoint Scanner
+
+There are two different scanner concepts.
+
+mhr-cfw-main has Google IP/SNI testing.
+
+Big Worm prototype has Cloudflare IP scanning using background goroutines, atomic.Value, cancellation when a candidate is found, and bounded concurrency.
+
+The new mhr_bridge must support scanner concepts without hardcoding a single “golden IP” model into the whole profile.
+
+Use:
+
+type EndpointProvider interface {
+    Pick(ctx context.Context, purpose string) (Endpoint, error)
+    Report(ctx context.Context, endpoint Endpoint, result DialResult)
+}
+
+Implement providers:
+
+GoogleIPProvider
+
+SNIPoolProvider
+
+WorkerEndpointProvider
+
+StaticProvider
+
+HealthAwareProvider
+
+Do not create one global scanner that all modes depend on.
+
+7.19 uTLS and TLS Fingerprint Strategy
+
+The Big Worm prototype uses uTLS with a Chrome-like ClientHello and HTTP/2 transport.
+
+For mhr_bridge, this should be implemented as an optional transport strategy.
+
+type TLSFingerprint string
+
+const (
+    TLSFingerprintDefault TLSFingerprint = "default"
+    TLSFingerprintChrome  TLSFingerprint = "chrome"
+)
+
+Rules:
+
+Default Go TLS should remain available for compatibility and testability.
+
+uTLS Chrome mode can be enabled for specific mhr paths.
+
+TLS verification must remain enabled by default.
+
+InsecureSkipVerify must not be the production default.
+
+If connecting to an IP while using SNI/Host override, verification should be handled through proper ServerName, certificate verification, or controlled pinning.
+
+Do not silently disable TLS verification.
+
+7.20 Host Routing Policy
+
+Host policy is required to avoid unsafe behavior.
+
+Policy categories:
+
+google_direct
+legacy_gas_allowed
+worker_stream_allowed
+opaque_requires_telebridge
+blocked
+
+Example:
+
+type HostPolicy struct {
+    DirectHosts []string
+    LegacyAllowedPorts []int
+    WorkerAllowedPorts []int
+    DenyPrivateIP bool
+    DenyLoopback bool
+}
+
+Rules:
+
+Private IP targets denied by default.
+
+Loopback targets denied by default.
+
+Unknown raw TCP should not go to GAS JSON.
+
+Worker/finalizer endpoints must not become open proxies.
+
+The destination policy may live partly in client config and must also be enforced remotely by Worker/finalizer when possible.
+
+7.21 Health Model
+
+mhr_bridge health should include:
+
+Mode.
+
+GAS enabled.
+
+Number of script IDs.
+
+Number of active script IDs.
+
+Number of scripts in cooldown.
+
+Direct Google enabled.
+
+Current Google IP.
+
+SNI pool size.
+
+Working SNI count.
+
+Worker enabled.
+
+Worker endpoint count.
+
+Healthy Worker endpoint count.
+
+Last safe error class.
+
+Do not include:
+
+Raw auth key.
+
+Raw Worker secret.
+
+Full deployment ID.
+
+Full target host.
+
+Route token.
+
+Envelope plaintext.
+
+Deployment IDs should be masked.
+
+The mhr guide explicitly says script IDs are masked in logs as prefix…suffix; the new implementation should preserve that habit.
+
+7.22 Diagnostics
+
+The profile should expose diagnostics equivalent to mhr-cfw workflows:
+
+test-gas
+
+test-worker
+
+test-sni
+
+scan-google-ips
+
+show-script-pool
+
+show-worker-health
+
+These diagnostics should be callable from CLI and GUI.
+
+They must be profile methods, not gateway methods.
+
+Example:
+
+type Diagnostics interface {
+    TestGAS(ctx context.Context) TestResult
+    TestWorker(ctx context.Context) []TestResult
+    TestSNI(ctx context.Context) []SNIResult
+    ScanGoogleIPs(ctx context.Context) []IPResult
+}
+
+The guide documents test, scan-ips, and test-sni as normal tools.
+
+7.23 Interaction with TeleBridge
+
+mhr_bridge should not implement Telegram transport internally unless it uses TeleBridge as a submodule.
+
+When target classification detects a raw TCP/Telegram-like stream and the active mhr mode cannot carry it, return a typed error:
+
+var ErrOpaqueStreamRequiresTeleBridge = errors.New("mhr_bridge: opaque stream requires telebridge or upstream socks5")
+
+Later, if configured:
+
+profiles:
+  mhr_bridge:
+    advanced:
+      opaque_stream:
+        strategy: telebridge
+
+Then mhr_bridge may delegate to TeleBridge.
+
+But Chapter 7 should only prepare the boundary.
+
+Do not implement Telegram-specific logic here.
+
+7.24 Interaction with Existing Falafel Pump
+
+mhr_bridge must use the existing Falafel pump.
+
+Do not implement a second generic pump.
+
+Worker stream or direct stream should return an io.ReadWriteCloser.
+
+The gateway then pumps:
+
+transport.Pump(ctx, clientConn, upstream, bufferPool)
+
+This preserves Falafel’s stream behavior and avoids reintroducing duplicated Big Worm pump logic.
+
+Big Worm’s sync.Pool and io.CopyBuffer ideas are valuable, but Falafel already has a centralized pump that should remain the canonical stream copy layer.
+
+7.25 Implementation Phases
+Phase 7.1 — Profile Skeleton
+
+Create internal/profile/mhrbridge.
+
+Create internal/mhrbridge.
+
+Register mhr_bridge.
+
+Return clear “not configured” errors until clients are implemented.
+
+Phase 7.2 — Config Binding
+
+Bind Chapter 4 config structs to mhrbridge.Options.
+
+Validate all modes.
+
+Load secrets by env.
+
+Mask deployment IDs.
+
+Phase 7.3 — GAS Script Pool
+
+Implement script pool.
+
+Implement rotation.
+
+Implement cooldown.
+
+Implement masked IDs.
+
+Add unit tests.
+
+Phase 7.4 — GAS Legacy Client
+
+Implement Apps Script JSON request/response client.
+
+Add fake Apps Script server tests.
+
+Do not implement MITM yet unless needed by test scope.
+
+Phase 7.5 — Direct Google Dialer
+
+Implement SNI pool.
+
+Implement direct host policy.
+
+Implement test-sni.
+
+Implement fake TLS tests.
+
+Phase 7.6 — Worker Endpoint Pool
+
+Implement Worker endpoint model.
+
+Implement health checks.
+
+Implement endpoint selection.
+
+Implement direct Worker stream stub.
+
+Phase 7.7 — Bootstrap Worker
+
+Implement Apps Script bootstrap ticket.
+
+Implement Worker ticket validation contract.
+
+Keep stream out of Apps Script.
+
+Phase 7.8 — Diagnostics
+
+Expose test-gas, test-worker, test-sni, scan-google-ips.
+
+Wire to CLI and later GUI.
+
+Phase 7.9 — Optional Legacy MITM
+
+Implement only if legacy HTTPS compatibility requires it.
+
+Keep under internal/mhrbridge/mitm.
+
+Do not change core gateway.
+
+7.26 Developer Tasks
+
+Task 7.1: Create internal/profile/mhrbridge.
+
+Acceptance:
+
+Profile registers as mhr_bridge.
+
+Descriptor is visible to CLI/GUI.
+
+Runtime implements profile.Runtime.
+
+Task 7.2: Create internal/mhrbridge.Options.
+
+Acceptance:
+
+All Chapter 4 config fields map into validated runtime options.
+
+Task 7.3: Implement secret loading.
+
+Acceptance:
+
+auth_key_env, worker.secret_env, and envelope_secret_env are loaded only when required by selected mode.
+
+Task 7.4: Implement ScriptPool.
+
+Acceptance:
+
+Round-robin selection works.
+
+Cooldown works.
+
+Duplicate IDs are rejected or de-duplicated.
+
+Masked ID rendering works.
+
+Task 7.5: Implement GAS fronting transport.
+
+Acceptance:
+
+HTTP client can connect to configured Google IP while using front SNI and GAS Host semantics.
+
+Task 7.6: Implement legacy GAS JSON request/response client.
+
+Acceptance:
+
+Fake GAS server receives expected auth, URL, method, headers, and body.
+
+Task 7.7: Implement direct host classifier.
+
+Acceptance:
+
+Google-owned and configured direct hosts route to direct_google.
+
+Unknown hosts do not route direct unless configured.
+
+Task 7.8: Implement SNI pool.
+
+Acceptance:
+
+Rotation works.
+
+Disabled entries are skipped.
+
+test-sni updates result state.
+
+Task 7.9: Implement Worker endpoint pool.
+
+Acceptance:
+
+Health-aware endpoint selection works.
+
+Failed endpoints enter cooldown.
+
+Task 7.10: Implement Worker direct stream MVP.
+
+Acceptance:
+
+A fake Worker can accept one stream and echo bytes.
+
+Task 7.11: Implement bootstrap Worker control-plane.
+
+Acceptance:
+
+Fake GAS returns ticket.
+
+Fake Worker accepts ticket.
+
+Stream does not pass through GAS.
+
+Task 7.12: Add typed errors.
+
+Required:
+
+ErrNoMHRRoute
+ErrGASUnavailable
+ErrScriptPoolExhausted
+ErrOpaqueStreamRequiresTeleBridge
+ErrWorkerUnavailable
+ErrDirectHostDenied
+ErrSNIPoolEmpty
+
+Task 7.13: Add diagnostics API.
+
+Acceptance:
+
+CLI can call test-gas, test-worker, test-sni, and scan-google-ips.
+
+Task 7.14: Add health model.
+
+Acceptance:
+
+Runtime status shows mode, script pool status, SNI pool status, Worker status, and last safe error.
+
+Task 7.15: Add event logging.
+
+Acceptance:
+
+No secret or full deployment ID appears in logs.
+
+7.27 Required Tests
+Config tests
+
+Load mhr_bridge.legacy_gas_json.yaml.
+
+Load mhr_bridge.direct_google.yaml.
+
+Load mhr_bridge.bootstrap_worker.yaml.
+
+Load mhr_bridge.direct_worker.yaml.
+
+Reject missing script ID in GAS mode.
+
+Reject missing auth key env in GAS mode.
+
+Reject missing Worker endpoint in Worker mode.
+
+Reject raw secret in YAML.
+
+Reject invalid mode.
+
+Script pool tests
+
+Single script selected.
+
+Multiple scripts round-robin.
+
+Cooldown excludes failed script.
+
+All scripts in cooldown returns error.
+
+429 triggers cooldown.
+
+Auth failure marks script hard failed.
+
+Masked ID format works.
+
+GAS client tests
+
+Fake GAS receives correct Host behavior.
+
+Auth key included only in request payload/header contract.
+
+Hop-by-hop headers stripped.
+
+Brotli stripped when configured.
+
+Body size cap enforced.
+
+Response size cap enforced.
+
+Non-200 GAS response maps to typed error.
+
+Quota response triggers script cooldown.
+
+Direct mode tests
+
+Direct host policy allows Google host.
+
+Direct host policy rejects unknown host.
+
+SNI pool rotates.
+
+SNI test records success.
+
+SNI test records failure.
+
+Google IP provider selects configured IP.
+
+Scanner cancellation works.
+
+Worker tests
+
+Endpoint pool selects healthy endpoint.
+
+Endpoint health failure degrades endpoint.
+
+Direct Worker stream echoes bytes.
+
+Worker error maps to typed error.
+
+Bootstrap ticket is required.
+
+Expired ticket rejected.
+
+Replay ticket rejected.
+
+Router tests
+
+Google host routes direct.
+
+Legacy mode routes compatible HTTP/HTTPS to GAS.
+
+Raw SOCKS5 TCP in legacy mode returns opaque-stream error.
+
+Bootstrap mode routes to Worker after bootstrap.
+
+Direct Worker mode routes to Worker.
+
+Blocked private IP target is rejected.
+
+Integration tests
+
+Gateway HTTP CONNECT → mhr_bridge legacy fake GAS.
+
+Gateway HTTP CONNECT → mhr_bridge direct fake TLS edge.
+
+Gateway SOCKS5 → mhr_bridge Worker fake stream.
+
+Bootstrap GAS fake → Worker fake stream.
+
+Script pool failover from script A to script B.
+
+SNI pool failover from SNI A to SNI B.
+
+Regression tests
+
+Existing Falafel gateway tests pass.
+
+Existing transport pump tests pass.
+
+Postchiha tests pass.
+
+Reality tests pass.
+
+No mhr_bridge code imports Postchiha internals.
+
+No gateway code imports internal/mhrbridge.
+
+7.28 Security Tests
+
+Raw secret in YAML rejected.
+
+Auth key never appears in logs.
+
+Worker secret never appears in logs.
+
+Deployment ID masked in logs.
+
+Route token not logged.
+
+Private IP target rejected by default.
+
+Loopback target rejected by default.
+
+Expired bootstrap ticket rejected.
+
+Replay bootstrap ticket rejected.
+
+Invalid AEAD token rejected.
+
+TLS verification enabled by default.
+
+InsecureSkipVerify rejected unless explicit dev mode is enabled.
+
+MITM disabled by default.
+
+CA key not logged.
+
+7.29 Non-Goals of This Chapter
+
+Do not implement cdn_finalizer.
+
+Do not implement TeleBridge.
+
+Do not make Apps Script carry arbitrary raw TCP.
+
+Do not add UDP.
+
+Do not add QUIC.
+
+Do not replace the Falafel pump.
+
+Do not rewrite the gateway.
+
+Do not merge Postchiha envelope semantics into mhr_bridge.
+
+Do not make Worker stateful unless the design explicitly adds Durable Object or finalizer state.
+
+Do not expose raw secrets in GUI.
+
+7.30 Review Checklist
+
+Before Chapter 8 starts:
+
+mhr_bridge is registered.
+
+Config modes validate.
+
+Script pool works.
+
+GAS legacy client works against fake server.
+
+Direct Google route has SNI pool and host policy.
+
+Worker endpoint pool exists.
+
+Direct Worker stream MVP works against fake Worker.
+
+Bootstrap Worker uses GAS only as control-plane.
+
+Opaque raw TCP is not silently sent to GAS JSON.
+
+Diagnostics exist.
+
+Health exists.
+
+Events are sanitized.
+
+Existing Falafel behavior is unchanged.
+
+mhr-cfw-main identity is preserved in the schema and runtime model.
+
+7.31 Chapter 7 Final Decision
+
+mhr_bridge will be implemented as a Falafel-native profile that preserves the original mhr-cfw-main strategy.
+
+It will keep Google IP, front SNI, Apps Script Host, deployment IDs, script rotation, SNI pool, direct mode, Worker-assisted mode, and diagnostics as first-class concepts.
+
+It will not pretend that Apps Script is a universal stream engine.
+
+Apps Script remains valid for legacy HTTP request/response relay and bootstrap/control-plane use.
+
+Worker/direct paths carry stronger stream behavior where supported.
+
+Raw opaque streams are routed to TeleBridge or another stream-capable path, not forced into GAS JSON.
+
+The next chapter should define cdn_finalizer, the separate profile for the path:
+
+Laptop Client → domain/IP behind Iranian CDN → CDN edge → foreign VPS finalizer → target

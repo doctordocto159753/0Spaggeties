@@ -1,0 +1,11 @@
+{
+  "name": "falafel-national-worker",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test nat_policy.test.mjs nat_replay.test.mjs national_fetch.test.mjs target_resolve.test.mjs"
+  }
+}

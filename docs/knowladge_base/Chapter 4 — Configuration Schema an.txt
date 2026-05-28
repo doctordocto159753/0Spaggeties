@@ -1,0 +1,1174 @@
+Chapter 4 — Configuration Schema and Profile Manager
+4.1 Purpose of This Chapter
+
+This chapter defines the configuration architecture and profile manager for the unified Falafel-based product.
+
+The configuration layer is one of the most important parts of the system because it determines whether the product remains modular or becomes a set of hardcoded experiments.
+
+The final client must support multiple profiles with different network models, but the user experience must remain simple. The GUI should present a small set of profile-specific fields, while the underlying schema must preserve the full technical detail required by each profile.
+
+This chapter has five goals:
+
+Preserve the existing Falafel configuration model.
+
+Extend the schema for mhr_bridge and cdn_finalizer.
+
+Keep profile configurations isolated.
+
+Represent the authentic mhr-cfw connection model accurately.
+
+Create a profile manager that selects, validates, and builds profile runtimes without leaking profile-specific logic into the gateway or GUI.
+
+4.2 Existing Falafel Configuration Principles
+
+Falafel already has a good configuration model. It should be extended, not replaced.
+
+The current Falafel config has several important qualities:
+
+It has a top-level active_profile.
+
+It has a shared base section.
+
+It has per-profile configuration under profiles.
+
+It separates normal fields from advanced fields.
+
+Advanced settings are opt-in.
+
+Defaults are centralized.
+
+Secrets are referenced through environment variable names rather than raw values.
+
+Validation happens before network components are constructed.
+
+Public binding is explicitly protected by public_bind_allowed.
+
+These principles must remain mandatory.
+
+The target schema should continue this shape:
+
+active_profile: mhr_bridge
+
+base:
+  ...
+
+profiles:
+  postchiha:
+    ...
+  reality_server:
+    ...
+  mhr_bridge:
+    ...
+  cdn_finalizer:
+    ...
+4.3 Configuration Design Rule
+
+The configuration schema must not flatten all profiles into one generic network object.
+
+This is important.
+
+A generic schema such as this is forbidden:
+
+profile:
+  url: ...
+  host: ...
+  secret: ...
+
+That style destroys the identity of each protocol and hides critical differences between profiles.
+
+Instead, each profile must retain its own vocabulary.
+
+reality_server needs Reality/Xray fields.
+
+postchiha needs Postchiha worker, edge, finalizer, envelope, and replay fields.
+
+mhr_bridge needs Google fronting, Apps Script, Worker, SNI pool, deployment IDs, direct mode, bootstrap mode, and legacy request/response mode.
+
+cdn_finalizer needs CDN-facing domain, finalizer identity, TLS authority, stream path, policy, auth, and health.
+
+The GUI may simplify these fields, but the schema must not lose them.
+
+4.4 mhr-cfw Authenticity Requirement
+
+The mhr_bridge profile must preserve the real mhr-cfw connection model.
+
+At minimum, the schema must represent:
+
+Google frontend IP.
+
+Front SNI domain.
+
+Host header target for Apps Script.
+
+Apps Script deployment ID or list of deployment IDs.
+
+Auth key environment variable.
+
+SNI host pool.
+
+Direct mode for accessing Google-owned domains without Apps Script.
+
+Legacy Apps Script JSON relay mode.
+
+Cloudflare Worker-assisted mode.
+
+Bootstrap mode where Apps Script helps acquire or validate a path, but Worker or finalizer carries the stream.
+
+Script rotation.
+
+Script blacklist/cooldown after quota or 429-style failure.
+
+Request timeout.
+
+Connect timeout.
+
+TLS verification mode.
+
+Optional MITM configuration for legacy HTTP relay mode.
+
+Host allowlist for direct SNI-rewrite routing.
+
+The mhr guide describes the core model clearly: the local client connects over TLS to a Google IP with SNI = www.google.com, while the encrypted HTTP Host header targets script.google.com; Google’s edge then routes to Apps Script.
+
+That exact distinction must exist in the schema:
+
+google_ip is not the same as front_domain.
+
+front_domain is not the same as gas_host.
+
+gas_host is not the same as the final target.
+
+script_id is not the same as auth_key_env.
+
+The schema must not collapse these concepts.
+
+4.5 Top-Level Schema
+
+The top-level schema should evolve to this:
+
+type AppConfig struct {
+    Version       int            `yaml:"version"`
+    ActiveProfile ProfileName    `yaml:"active_profile"`
+    Base          BaseConfig     `yaml:"base"`
+    Profiles      ProfilesConfig `yaml:"profiles"`
+}
+
+version is required for future migrations.
+
+active_profile selects exactly one runtime profile.
+
+base contains application-wide runtime settings.
+
+profiles contains all profile-specific config blocks.
+
+The application must validate the selected profile strictly. Non-selected profiles may be structurally present with empty defaults, but the selected profile must be complete.
+
+4.6 Base Config
+
+The base config should be extended without breaking current Falafel semantics.
+
+Recommended structure:
+
+type BaseConfig struct {
+    ListenHost        string        `yaml:"listen_host"`
+    ListenPort        int           `yaml:"listen_port"`
+    PublicBindAllowed bool          `yaml:"public_bind_allowed"`
+
+    HTTPConnect HTTPConnectConfig `yaml:"http_connect"`
+    SOCKS5      SOCKS5Config      `yaml:"socks5"`
+
+    LogLevel  string `yaml:"log_level"`
+    LogFormat string `yaml:"log_format"`
+
+    MaxConnections int           `yaml:"max_connections"`
+    ShutdownGrace  time.Duration `yaml:"shutdown_grace"`
+    ConnectionIdle time.Duration `yaml:"connection_idle_timeout"`
+
+    ConfigStorage ConfigStorage `yaml:"config_storage"`
+}
+
+Backward compatibility rule:
+
+Existing listen_host and listen_port remain the default HTTP CONNECT listener.
+
+The new nested listener sections should be optional at first.
+
+If http_connect.enabled is omitted, default to enabled.
+
+If socks5.enabled is omitted, default to disabled until Chapter 5 implements SOCKS5.
+
+4.7 Listener Config
+
+HTTP CONNECT:
+
+type HTTPConnectConfig struct {
+    Enabled bool   `yaml:"enabled"`
+    Host    string `yaml:"host"`
+    Port    int    `yaml:"port"`
+}
+
+SOCKS5:
+
+type SOCKS5Config struct {
+    Enabled bool   `yaml:"enabled"`
+    Host    string `yaml:"host"`
+    Port    int    `yaml:"port"`
+
+    AuthEnabled bool   `yaml:"auth_enabled"`
+    UsernameEnv string `yaml:"username_env"`
+    PasswordEnv string `yaml:"password_env"`
+
+    HandshakeTimeout time.Duration `yaml:"handshake_timeout"`
+}
+
+Rules:
+
+SOCKS5 auth secrets must use env vars.
+
+No raw SOCKS5 password in YAML.
+
+0.0.0.0 still requires public_bind_allowed: true.
+
+The SOCKS5 listener must not become a public proxy by accident.
+
+4.8 Profiles Config
+
+Profiles should be extended like this:
+
+type ProfilesConfig struct {
+    National     NationalProfile     `yaml:"national_server"`
+    Reality      RealityProfile      `yaml:"reality_server"`
+    Postchi      PostchiProfile      `yaml:"postchiha"`
+    MHRBridge    MHRBridgeProfile    `yaml:"mhr_bridge"`
+    CDNFinalizer CDNFinalizerProfile `yaml:"cdn_finalizer"`
+}
+
+national_server may remain during migration, but it should not be promoted as a final user-facing profile unless explicitly required later.
+
+4.9 Profile Manager Responsibilities
+
+The profile manager owns these responsibilities:
+
+Validate the selected profile.
+
+Build the selected profile runtime.
+
+Expose profile metadata to GUI.
+
+Prevent unsupported profile names.
+
+Prevent deprecated profile aliases from silently working.
+
+Apply profile-specific defaults.
+
+Resolve secret names into runtime secret handles.
+
+Create the selected profile’s transport.StreamDialer.
+
+Expose profile health.
+
+It must not:
+
+Accept inbound client connections.
+
+Pump streams.
+
+Open GUI windows.
+
+Read raw secrets into config structs.
+
+Log secret values.
+
+4.10 Profile Name Type
+
+Profile names should remain typed.
+
+type ProfileName string
+
+const (
+    ProfileNational     ProfileName = "national_server"
+    ProfileReality      ProfileName = "reality_server"
+    ProfilePostchiha    ProfileName = "postchiha"
+    ProfileMHRBridge    ProfileName = "mhr_bridge"
+    ProfileCDNFinalizer ProfileName = "cdn_finalizer"
+)
+
+Deprecated names should fail explicitly.
+
+Example:
+
+var DeprecatedProfiles = map[string]string{
+    "google_fronting": "removed; use mhr_bridge",
+    "domain_fronting": "removed; use mhr_bridge or cdn_finalizer",
+    "custom_domain": "removed; use cdn_finalizer",
+}
+
+Failure message:
+
+profile "google_fronting" is deprecated; use "mhr_bridge"
+4.11 mhr_bridge Config
+
+The mhr_bridge profile must be explicit.
+
+type MHRBridgeProfile struct {
+    Base     MHRBridgeBase     `yaml:"base"`
+    Advanced MHRBridgeAdvanced `yaml:"advanced"`
+}
+
+Base:
+
+type MHRBridgeBase struct {
+    Mode string `yaml:"mode"`
+
+    GAS     MHRGASConfig     `yaml:"gas"`
+    Worker  MHRWorkerConfig  `yaml:"worker"`
+    Direct  MHRDirectConfig  `yaml:"direct"`
+    Legacy  MHRLegacyConfig  `yaml:"legacy"`
+}
+
+Supported modes:
+
+legacy_gas_json
+bootstrap_worker
+direct_worker
+direct_google
+
+Meaning:
+
+legacy_gas_json uses Apps Script request/response relay behavior.
+
+bootstrap_worker uses Apps Script as bootstrap/control-plane and Worker as the stronger path.
+
+direct_worker connects directly to the enhanced Worker path.
+
+direct_google uses Google SNI-rewrite/direct routing for Google-owned hosts and configured direct hosts.
+
+This mode list intentionally preserves mhr-cfw semantics while making the data-plane role clearer.
+
+4.12 MHR GAS Config
+type MHRGASConfig struct {
+    Enabled bool `yaml:"enabled"`
+
+    GoogleIP     string   `yaml:"google_ip"`
+    GoogleIPs    []string `yaml:"google_ips"`
+    FrontDomain  string   `yaml:"front_domain"`
+    FrontDomains []string `yaml:"front_domains"`
+
+    GASHost string `yaml:"gas_host"`
+
+    ScriptID  string   `yaml:"script_id"`
+    ScriptIDs []string `yaml:"script_ids"`
+
+    AuthKeyEnv string `yaml:"auth_key_env"`
+
+    RequestTimeout time.Duration `yaml:"request_timeout"`
+    ConnectTimeout time.Duration `yaml:"connect_timeout"`
+
+    VerifySSL bool `yaml:"verify_ssl"`
+}
+
+Validation rules:
+
+google_ip or google_ips is required when GAS is enabled.
+
+front_domain or front_domains is required when GAS is enabled.
+
+gas_host defaults to script.google.com.
+
+script_id or script_ids is required in legacy_gas_json and bootstrap_worker.
+
+auth_key_env is required when GAS is enabled.
+
+auth_key_env must be an environment variable name, not a raw secret.
+
+verify_ssl defaults to true.
+
+If both script_id and script_ids are set, merge them with de-duplication.
+
+The mhr guide allows script_id to be a single value or a JSON array, and this must be reflected in the Go schema as either a single field, list field, or normalized internal list.
+
+4.13 MHR Worker Config
+type MHRWorkerConfig struct {
+    Enabled   bool                `yaml:"enabled"`
+    SecretEnv string              `yaml:"secret_env"`
+    Wire      string              `yaml:"wire"`
+    UserAgent string              `yaml:"user_agent"`
+    Endpoints []MHRWorkerEndpoint `yaml:"endpoints"`
+}
+
+Endpoint:
+
+type MHRWorkerEndpoint struct {
+    Name          string `yaml:"name"`
+    QuotaGroup    string `yaml:"quota_group"`
+    Weight        int    `yaml:"weight"`
+
+    HealthURL     string `yaml:"health_url"`
+    StreamURL     string `yaml:"stream_url"`
+    BootstrapURL  string `yaml:"bootstrap_url"`
+    LegacyURL     string `yaml:"legacy_url"`
+
+    DialAddr      string `yaml:"dial_addr"`
+    TLSServerName string `yaml:"tls_server_name"`
+    HTTPAuthority string `yaml:"http_authority"`
+
+    Enabled *bool `yaml:"enabled,omitempty"`
+}
+
+Validation rules:
+
+At least one enabled endpoint is required in bootstrap_worker and direct_worker.
+
+secret_env is required when Worker mode is enabled.
+
+wire defaults to mhr_fused_v1.
+
+stream_url is required for streaming modes.
+
+bootstrap_url is required for bootstrap mode unless GAS bootstrap is used exclusively.
+
+health_url is optional but strongly recommended.
+
+tls_server_name and http_authority must remain separate.
+
+Do not collapse stream_url, tls_server_name, and http_authority into one field.
+
+4.14 MHR Direct Config
+type MHRDirectConfig struct {
+    Enabled bool `yaml:"enabled"`
+
+    Hosts []string `yaml:"hosts"`
+
+    SNIHosts []string `yaml:"sni_hosts"`
+
+    Scan MHRScanConfig `yaml:"scan"`
+}
+
+Scan config:
+
+type MHRScanConfig struct {
+    Enabled            bool          `yaml:"enabled"`
+    FetchIPsFromAPI    bool          `yaml:"fetch_ips_from_api"`
+    MaxIPsToScan       int           `yaml:"max_ips_to_scan"`
+    ScanBatchSize      int           `yaml:"scan_batch_size"`
+    GoogleIPValidation bool          `yaml:"google_ip_validation"`
+    Interval           time.Duration `yaml:"interval"`
+    Timeout            time.Duration `yaml:"timeout"`
+}
+
+This preserves mhr’s direct mode behavior and SNI pool workflow.
+
+The mhr guide describes test-sni, scan-ips, google_ip, front_domain, and sni_hosts as operationally important configuration elements; the schema must support them instead of hiding them behind a generic endpoint list.
+
+4.15 MHR Legacy Config
+type MHRLegacyConfig struct {
+    MaxBodyBytes         int64 `yaml:"max_body_bytes"`
+    MaxResponseBodyBytes int64 `yaml:"max_response_body_bytes"`
+
+    StripBrotli bool `yaml:"strip_brotli"`
+    StripHopHeaders bool `yaml:"strip_hop_headers"`
+
+    MITM MHRMITMConfig `yaml:"mitm"`
+}
+
+MITM:
+
+type MHRMITMConfig struct {
+    Enabled      bool   `yaml:"enabled"`
+    AutoGenerate bool   `yaml:"auto_generate"`
+    CACertPath   string `yaml:"ca_cert_path"`
+    CAKeyPath    string `yaml:"ca_key_path"`
+    CertCacheDir string `yaml:"cert_cache_dir"`
+}
+
+Rules:
+
+MITM is allowed only in legacy_gas_json.
+
+MITM must be explicit.
+
+CA private key path must never be uploaded or logged.
+
+GUI must warn the user before enabling MITM.
+
+The legacy Apps Script mode must strip or normalize unsupported encodings and hop-by-hop headers because request/response relays do not behave like raw TCP streams. The mhr guide explicitly notes Brotli handling limitations in the Apps Script path.
+
+4.16 MHR Advanced Config
+type MHRBridgeAdvanced struct {
+    Enabled bool `yaml:"enabled"`
+
+    Pool   MHRPoolConfig   `yaml:"pool"`
+    Budget MHRBudgetConfig `yaml:"budget"`
+    Stream MHRStreamConfig `yaml:"stream"`
+    Crypto MHRCryptoConfig `yaml:"crypto"`
+    Replay MHRReplayConfig `yaml:"replay"`
+    Policy MHRPolicyConfig `yaml:"policy"`
+    Health MHRHealthConfig `yaml:"health"`
+}
+
+Pool:
+
+type MHRPoolConfig struct {
+    Strategy string `yaml:"strategy"`
+}
+
+Supported strategies:
+
+failover
+weighted_round_robin
+health_aware
+parallel_first_success
+
+Stream:
+
+type MHRStreamConfig struct {
+    PersistentChannel   bool          `yaml:"persistent_channel"`
+    Multiplex           bool          `yaml:"multiplex"`
+    MaxStreamsPerChannel int          `yaml:"max_streams_per_channel"`
+    IdleKeepalive       time.Duration `yaml:"idle_keepalive_interval"`
+    IdleTimeout         time.Duration `yaml:"idle_timeout"`
+    MaxSessionDuration  time.Duration `yaml:"max_session_duration"`
+}
+
+Crypto:
+
+type MHRCryptoConfig struct {
+    Scheme             string        `yaml:"scheme"`
+    EnvelopeSecretEnv  string        `yaml:"envelope_secret_env"`
+    SessionKeyRotation bool          `yaml:"session_key_rotation"`
+    RekeyAfterBytes    int64         `yaml:"rekey_after_bytes"`
+    RekeyAfterDuration time.Duration `yaml:"rekey_after_duration"`
+}
+
+Replay:
+
+type MHRReplayConfig struct {
+    Enabled                  bool          `yaml:"enabled"`
+    Window                   time.Duration `yaml:"window"`
+    MaxEntries               int           `yaml:"max_entries"`
+    RequireMonotonicSequence bool          `yaml:"require_monotonic_sequence"`
+}
+
+Policy:
+
+type MHRPolicyConfig struct {
+    AllowedPorts      []int `yaml:"allowed_ports"`
+    DenyPrivateIP     bool  `yaml:"deny_private_ip"`
+    DenyLoopback      bool  `yaml:"deny_loopback"`
+    HideTargetInLogs  bool  `yaml:"hide_target_in_logs"`
+}
+4.17 cdn_finalizer Config
+
+The cdn_finalizer profile must be separate from mhr_bridge.
+
+type CDNFinalizerProfile struct {
+    Base     CDNFinalizerBase     `yaml:"base"`
+    Advanced CDNFinalizerAdvanced `yaml:"advanced"`
+}
+
+Base:
+
+type CDNFinalizerBase struct {
+    SecretEnv string `yaml:"secret_env"`
+
+    Endpoints []CDNFinalizerEndpoint `yaml:"endpoints"`
+
+    FinalizerID string `yaml:"finalizer_id"`
+}
+
+Endpoint:
+
+type CDNFinalizerEndpoint struct {
+    Name          string `yaml:"name"`
+    Weight        int    `yaml:"weight"`
+
+    DialAddr      string `yaml:"dial_addr"`
+    TLSServerName string `yaml:"tls_server_name"`
+    HTTPAuthority string `yaml:"http_authority"`
+    StreamPath    string `yaml:"stream_path"`
+    HealthURL     string `yaml:"health_url"`
+
+    CDNProvider string `yaml:"cdn_provider"`
+
+    Enabled *bool `yaml:"enabled,omitempty"`
+}
+
+Advanced:
+
+type CDNFinalizerAdvanced struct {
+    Enabled bool `yaml:"enabled"`
+
+    Pool   CDNPoolConfig   `yaml:"pool"`
+    Stream CDNStreamConfig `yaml:"stream"`
+    Auth   CDNAuthConfig   `yaml:"auth"`
+    Replay CDNReplayConfig `yaml:"replay"`
+    Policy CDNPolicyConfig `yaml:"policy"`
+    Health CDNHealthConfig `yaml:"health"`
+}
+
+Rules:
+
+dial_addr, tls_server_name, and http_authority must be separate.
+
+This is required because the client may connect to one address, present one SNI, and use another HTTP authority depending on the CDN/finalizer topology.
+
+The finalizer must have authentication and destination policy.
+
+The finalizer must not become an open proxy.
+
+4.18 Profile Manager Build Flow
+
+The profile manager build flow:
+
+1. Load raw YAML.
+2. Strict-decode into AppConfig.
+3. Apply version migration.
+4. Apply defaults.
+5. Validate base config.
+6. Resolve active profile.
+7. Validate selected profile.
+8. Resolve secret handles.
+9. Build profile runtime.
+10. Return runtime to internal/app.
+
+Important rule:
+
+No raw secret should be resolved before validation proves that the selected profile needs it.
+
+Example:
+
+If active_profile: reality_server, the app should not load MHR_CFW_AUTH_KEY.
+
+4.19 Defaults Strategy
+
+Defaults must remain centralized.
+
+Existing Falafel already uses a defaults file. The new profiles must follow the same pattern.
+
+Suggested defaults:
+
+const (
+    DefaultHTTPConnectPort = 10808
+    DefaultSOCKS5Port      = 10809
+
+    DefaultMHRGasHost      = "script.google.com"
+    DefaultMHRFrontDomain  = "www.google.com"
+    DefaultMHRGoogleIP     = "216.239.38.120"
+
+    DefaultMHRRequestTimeout = 60 * time.Second
+    DefaultMHRConnectTimeout = 10 * time.Second
+
+    DefaultMHRWire = "mhr_fused_v1"
+
+    DefaultCDNStreamPath = "/stream"
+)
+
+Do not scatter defaults inside constructors.
+
+Constructors may assume validated and defaulted config.
+
+4.20 YAML Example: mhr_bridge Legacy Apps Script
+version: 1
+active_profile: mhr_bridge
+
+base:
+  listen_host: 127.0.0.1
+  listen_port: 8085
+  public_bind_allowed: false
+  log_level: info
+  log_format: text
+  max_connections: 512
+  shutdown_grace: 10s
+  connection_idle_timeout: 90s
+
+profiles:
+  mhr_bridge:
+    base:
+      mode: legacy_gas_json
+      gas:
+        enabled: true
+        google_ip: "216.239.38.120"
+        front_domain: "www.google.com"
+        gas_host: "script.google.com"
+        script_ids:
+          - "PASTE_DEPLOYMENT_ID_1"
+          - "PASTE_DEPLOYMENT_ID_2"
+        auth_key_env: "MHR_CFW_AUTH_KEY"
+        request_timeout: 60s
+        connect_timeout: 10s
+        verify_ssl: true
+      legacy:
+        max_body_bytes: 10485760
+        max_response_body_bytes: 10485760
+        strip_brotli: true
+        strip_hop_headers: true
+        mitm:
+          enabled: true
+          auto_generate: true
+          ca_cert_path: "./certs/mhr-cfw-ca.crt"
+          ca_key_path: "./certs/mhr-cfw-ca.key"
+          cert_cache_dir: "./certs/cache"
+    advanced:
+      enabled: false
+4.21 YAML Example: mhr_bridge Bootstrap Worker
+version: 1
+active_profile: mhr_bridge
+
+base:
+  listen_host: 127.0.0.1
+  listen_port: 8085
+  public_bind_allowed: false
+  log_level: info
+  log_format: text
+  max_connections: 512
+  shutdown_grace: 15s
+  connection_idle_timeout: 180s
+
+profiles:
+  mhr_bridge:
+    base:
+      mode: bootstrap_worker
+      gas:
+        enabled: true
+        google_ip: "216.239.38.120"
+        front_domain: "www.google.com"
+        gas_host: "script.google.com"
+        script_id: "PASTE_DEPLOYMENT_ID"
+        auth_key_env: "MHR_CFW_AUTH_KEY"
+        request_timeout: 60s
+        connect_timeout: 10s
+        verify_ssl: true
+      worker:
+        enabled: true
+        secret_env: "MHR_CFW_FUSED_SECRET"
+        wire: "mhr_fused_v1"
+        user_agent: "falafel-mhr-bridge/1.0"
+        endpoints:
+          - name: cf-enhanced-1
+            quota_group: cf-account-1
+            weight: 10
+            health_url: "https://worker.example.workers.dev/health"
+            stream_url: "https://worker.example.workers.dev/mhr-stream"
+            bootstrap_url: "https://worker.example.workers.dev/bootstrap"
+            tls_server_name: "worker.example.workers.dev"
+            http_authority: "worker.example.workers.dev"
+    advanced:
+      enabled: true
+      pool:
+        strategy: weighted_round_robin
+      stream:
+        persistent_channel: true
+        multiplex: true
+        max_streams_per_channel: 64
+        idle_keepalive_interval: 20s
+        idle_timeout: 180s
+        max_session_duration: 600s
+      crypto:
+        scheme: hkdf_aes_256_gcm
+        envelope_secret_env: MHR_CFW_FUSED_SECRET
+        session_key_rotation: true
+        rekey_after_bytes: 67108864
+        rekey_after_duration: 300s
+      replay:
+        enabled: true
+        window: 120s
+        max_entries: 10000
+        require_monotonic_sequence: true
+      policy:
+        allowed_ports: [443, 80]
+        deny_private_ip: true
+        deny_loopback: true
+        hide_target_in_logs: true
+4.22 YAML Example: cdn_finalizer
+version: 1
+active_profile: cdn_finalizer
+
+base:
+  listen_host: 127.0.0.1
+  listen_port: 8085
+  public_bind_allowed: false
+  log_level: info
+  log_format: text
+  max_connections: 512
+  shutdown_grace: 15s
+  connection_idle_timeout: 180s
+
+profiles:
+  cdn_finalizer:
+    base:
+      secret_env: FALAFEL_CDN_FINALIZER_SECRET
+      finalizer_id: finalizer-prod-1
+      endpoints:
+        - name: cdn-primary
+          cdn_provider: iran-cdn
+          weight: 100
+          dial_addr: "203.0.113.10:443"
+          tls_server_name: "front.example.ir"
+          http_authority: "front.example.ir"
+          stream_path: "/stream"
+          health_url: "https://front.example.ir/health"
+    advanced:
+      enabled: true
+      pool:
+        strategy: failover
+      stream:
+        persistent_channel: true
+        idle_timeout: 180s
+        max_session_duration: 900s
+      auth:
+        key_id: k1
+        token_ttl: 30s
+      replay:
+        enabled: true
+        window: 120s
+        max_entries: 10000
+      policy:
+        allowed_ports: [443, 80]
+        deny_private_ip: true
+        deny_loopback: true
+        hide_target_in_logs: true
+4.23 Validation Rules
+
+Validation must be strict and profile-aware.
+
+Global validation:
+
+version must be supported.
+
+active_profile must be known.
+
+base.listen_host must be non-empty.
+
+base.listen_port must be valid.
+
+Public bind must require explicit opt-in.
+
+log_level must be supported.
+
+max_connections must be positive.
+
+shutdown_grace must be positive.
+
+Selected profile must validate successfully.
+
+MHR validation:
+
+mode must be supported.
+
+legacy_gas_json requires GAS enabled.
+
+legacy_gas_json requires script ID and auth key env.
+
+bootstrap_worker requires GAS and Worker unless explicitly configured otherwise.
+
+direct_worker requires Worker.
+
+direct_google requires direct config and fronting values.
+
+Raw secrets in YAML must be rejected.
+
+gas_host, front_domain, and google_ip must not be conflated.
+
+Worker endpoint names must be unique.
+
+Script IDs must be de-duplicated.
+
+CDN finalizer validation:
+
+At least one endpoint is required.
+
+Endpoint names must be unique.
+
+secret_env is required.
+
+stream_path is required.
+
+tls_server_name is required.
+
+http_authority is required.
+
+Private destination policy defaults must be safe.
+
+4.24 Config Migration
+
+The project should support config migration but not silently reinterpret unsafe configs.
+
+Migration examples:
+
+script_id string → normalized internal list.
+
+front_domain string → normalized internal SNI pool list.
+
+Old profile: mhr_cfw_fused → rejected with message: use active_profile: mhr_bridge.
+
+Old gateway.listen_addr → split into base.listen_host and base.listen_port.
+
+Old disable_socks5 → converted into base.socks5.enabled.
+
+Unsafe migrations must not be automatic.
+
+Example:
+
+A raw auth_key in YAML must not be migrated to auth_key_env. The user must manually create an environment variable.
+
+4.25 GUI Config Model
+
+The GUI should not expose every field in the first screen.
+
+Recommended GUI layers:
+
+Basic tab:
+
+Profile.
+
+HTTP listen host/port.
+
+SOCKS5 enable/port.
+
+For mhr_bridge: mode, Google IP, front domain, Apps Script ID, auth key env, Worker endpoint.
+
+For cdn_finalizer: domain, finalizer endpoint, secret env.
+
+Advanced tab:
+
+SNI pool.
+
+Script rotation.
+
+Worker pool.
+
+Replay settings.
+
+Policy.
+
+Timeouts.
+
+MITM.
+
+Debug tab:
+
+Health check interval.
+
+Log level.
+
+Test SNI.
+
+Test Apps Script.
+
+Test Worker.
+
+Test finalizer.
+
+The GUI writes the same YAML schema. There must not be a separate hidden GUI config format.
+
+4.26 Profile Metadata for GUI
+
+Each profile factory should expose metadata:
+
+type ProfileDescriptor struct {
+    Name        ProfileName
+    DisplayName string
+    Description string
+    Stability   string
+    Shareable   bool
+    SupportsHTTPConnect bool
+    SupportsSOCKS5 bool
+    RequiresRemoteDeploy bool
+    RequiresMITM bool
+}
+
+Example:
+
+reality_server: shareable true.
+
+postchiha: shareable false.
+
+mhr_bridge: shareable false by default.
+
+cdn_finalizer: shareable false by default.
+
+The GUI uses this descriptor to show warnings and form fields.
+
+4.27 Developer Tasks
+
+Task 4.1: Add config versioning.
+
+Acceptance:
+
+version: 1 loads.
+
+Missing version defaults to 1 only during migration.
+
+Unsupported version fails clearly.
+
+Task 4.2: Add ProfileMHRBridge and ProfileCDNFinalizer.
+
+Acceptance:
+
+The config parser recognizes both profile names.
+
+Runtime may still return “not implemented” until later chapters.
+
+Task 4.3: Extend ProfilesConfig.
+
+Acceptance:
+
+Existing profile configs still load.
+
+New empty profile blocks do not break old tests.
+
+Task 4.4: Add listener config.
+
+Acceptance:
+
+Old listen_host / listen_port behavior remains unchanged.
+
+SOCKS5 config validates but does not need to run until Chapter 5.
+
+Task 4.5: Add MHRBridgeProfile structs.
+
+Acceptance:
+
+Legacy, bootstrap, direct worker, and direct Google examples decode.
+
+Task 4.6: Add CDNFinalizerProfile structs.
+
+Acceptance:
+
+Example config decodes and validates.
+
+Task 4.7: Add normalization functions.
+
+Required functions:
+
+NormalizeScriptIDs()
+NormalizeFrontDomains()
+NormalizeGoogleIPs()
+NormalizeMHRMode()
+NormalizeEndpointEnabled()
+
+Task 4.8: Add strict secret validation.
+
+Acceptance:
+
+Raw-looking secrets in YAML fail.
+
+Env var names pass.
+
+Task 4.9: Add profile descriptors.
+
+Acceptance:
+
+GUI can list supported profiles without importing profile implementation packages.
+
+Task 4.10: Add migration tests.
+
+Acceptance:
+
+Old Falafel configs still load.
+
+Old mhr-cfw-cna style examples produce controlled migration errors or explicit conversion output.
+
+4.28 Required Tests
+
+Config unit tests:
+
+Load existing national_server.yaml.
+
+Load existing postchiha.yaml.
+
+Load existing reality_server.yaml.
+
+Load mhr_bridge.legacy_gas_json.yaml.
+
+Load mhr_bridge.bootstrap_worker.yaml.
+
+Load mhr_bridge.direct_worker.yaml.
+
+Load cdn_finalizer.yaml.
+
+Reject unknown profile.
+
+Reject deprecated profile.
+
+Reject raw secret.
+
+Reject public bind without opt-in.
+
+Reject MHR GAS mode without script ID.
+
+Reject Worker mode without endpoints.
+
+Reject CDN finalizer without policy defaults.
+
+Normalization tests:
+
+Single script ID becomes one-item list.
+
+List script IDs de-duplicate.
+
+Single front domain becomes SNI pool.
+
+Google IP list de-duplicates.
+
+Disabled endpoint is ignored.
+
+Migration tests:
+
+Old gateway.listen_addr can be parsed by migration helper.
+
+Old profile: mhr_cfw_fused is rejected with clear guidance.
+
+Old raw auth_key is rejected.
+
+4.29 Non-Goals of This Chapter
+
+This chapter does not implement mhr_bridge transport.
+
+This chapter does not implement cdn_finalizer transport.
+
+This chapter does not implement SOCKS5 runtime.
+
+This chapter does not implement GUI.
+
+This chapter does not change Postchiha behavior.
+
+This chapter does not change Reality behavior.
+
+It only defines the schema, validation, migration, and profile selection foundation.
+
+4.30 Review Checklist
+
+Before Chapter 5 starts:
+
+Existing Falafel configs still load.
+
+Existing validation tests still pass.
+
+New profile names are recognized.
+
+MHR config accurately represents Google IP, front SNI, GAS Host, script IDs, auth env, Worker endpoints, SNI pool, and direct mode.
+
+CDN finalizer config is separate from mhr_bridge.
+
+Secrets remain env-only.
+
+Defaults remain centralized.
+
+Profile descriptors exist.
+
+GUI can discover profile metadata.
+
+Config migration strategy is documented.
+
+4.31 Chapter 4 Final Decision
+
+The configuration system will remain Falafel-native and profile-isolated.
+
+The existing base/profile/advanced pattern is preserved.
+
+mhr_bridge is modeled with full respect for the original mhr-cfw strategy: Google IP, front SNI, Apps Script Host, deployment IDs, auth key, SNI pool, direct mode, Worker-assisted mode, and bootstrap semantics are all first-class configuration concepts.
+
+cdn_finalizer is a separate profile, not a variation of mhr_bridge.
+
+The next chapter should define the gateway architecture in detail: preserving the current HTTP CONNECT gateway, adding SOCKS5, and ensuring both ingress types feed the same profile-neutral transport.StreamDialer.

@@ -1,0 +1,41 @@
+﻿0Spaggeties V 0.1 reconciliation summary
+
+Source A (IDE path): D:\Code projects\0Spaggeties\Falafel_v1.1.8_postchiha_operational_patch
+Source B (LEGACY path): D:\Code projects\0Spaggeties\0Spaggeties\LEGACY CODES\Falafel_v1.1.8_postchiha_operational_patch
+
+A files: 268
+B files: 318
+Only in A: 45
+Only in B: 95
+Different shared files: 23
+
+Active merge decisions:
+- Base tree copied from Source B because it contains Chapters 10-13 additions: auth, policy, redact, cdn_finalizer, TeleBridge, observability, GUI backend, testkit, integration/security tests.
+- Active override from Source A: internal/postchiha/envelope.go, because it removes the unused strings import that broke full build in Source B.
+- Active additions from Source A: internal/gateway/manager.go, internal/gateway/manager_test.go, internal/gateway/socks5.go, internal/gateway/socks5_test.go.
+- Other Source A-only files were preserved under _reconciliation/source-A-only because their app/profile/config APIs conflict with the newer Source B profile/config implementation.
+
+Different shared files:
+cmd/relay/main.go
+internal/config/config.go
+internal/config/config_test.go
+internal/config/defaults.go
+internal/config/loader.go
+internal/config/profiles.go
+internal/config/validation.go
+internal/config/worker_endpoint.go
+internal/gateway/gateway.go
+internal/gateway/gateway_test.go
+internal/mhrbridge/classifier.go
+internal/mhrbridge/dialer.go
+internal/mhrbridge/dialer_test.go
+internal/mhrbridge/errors.go
+internal/mhrbridge/gas/client.go
+internal/mhrbridge/gas/script_pool.go
+internal/mhrbridge/gas/script_pool_test.go
+internal/mhrbridge/options.go
+internal/mhrbridge/router.go
+internal/mhrbridge/router_test.go
+internal/mhrbridge/worker/client.go
+internal/postchiha/envelope.go
+README.md

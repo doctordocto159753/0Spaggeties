@@ -1,0 +1,45 @@
+active_profile: reality_server
+
+base:
+  listen_host: 127.0.0.1
+  listen_port: 10809
+  public_bind_allowed: false
+  log_level: info
+  log_format: text
+  max_connections: 512
+  shutdown_grace: 5s
+  connection_idle_timeout: 10m
+
+profiles:
+  national_server:
+    base:
+      secret_env: ""
+      workers: []
+
+  reality_server:
+    base:
+      server: reality.example.com
+      port: 443
+      uuid_env: FALAFEL_REALITY_UUID
+      public_key_env: FALAFEL_REALITY_PUBLIC_KEY
+      short_id_env: FALAFEL_REALITY_SHORT_ID
+      sni: www.microsoft.com
+      flow: xtls-rprx-vision
+    advanced:
+      enabled: false
+      xray:
+        fingerprint: chrome
+        network: tcp
+        security: reality
+        encryption: none
+      stream:
+        copy_buffer_kb: 64
+      xray_balancer:
+        enabled: false
+        endpoints: []
+
+  postchiha:
+    base:
+      postchi_secret_env: ""
+      postchi_workers: []
+      edge_workers: []

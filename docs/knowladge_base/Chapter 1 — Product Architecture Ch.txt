@@ -1,0 +1,578 @@
+Chapter 1 — Product Architecture Charter, Scope, and Engineering Principles
+1.1 Purpose of This Document
+
+This document defines the technical architecture, engineering roadmap, module boundaries, implementation tasks, and testing strategy for the next-generation unified Falafel-based client.
+
+The project is not a simple merge of independent codebases. It is a controlled product-level reconstruction using Falafel as the central runtime, while selectively integrating proven ideas from mhr-cfw, TeleBridge, and the existing Postchiha/Reality profiles.
+
+The primary goal is to preserve the working qualities of the current Falafel core while restructuring the system into a modular, profile-driven, testable, and production-grade network client.
+
+This chapter establishes the architectural charter. Later chapters must follow the decisions made here unless a formal design review changes them.
+
+1.2 Product Definition
+
+The final product is a Windows-first Go client with a simple GUI and CLI-compatible runtime. The client allows the user to choose a connection profile, configure profile-specific parameters, start and stop the local gateway, and inspect operational logs.
+
+The product must support at least the following profiles:
+
+postchiha
+reality_server
+mhr_bridge
+cdn_finalizer
+
+Each profile must be isolated behind a common runtime contract. The gateway must not care whether the selected profile internally uses Cloudflare Workers, Google Apps Script, Xray/Reality, a CDN-fronted finalizer, or a TeleBridge relay.
+
+The product should be treated as a profile runtime platform, not as a single-purpose proxy.
+
+1.3 Core Architectural Decision
+
+The central architectural decision is:
+
+Falafel remains the core runtime and orchestration base.
+
+This means the current Falafel codebase must not be discarded or casually rewritten. Existing implementation details, optimizations, socket behavior, worker behavior, error handling, logging conventions, profile contracts, and runtime structure must be preserved unless there is a specific technical reason to change them.
+
+The default action for existing working Falafel code is:
+
+Reuse first.
+Move second.
+Refactor third.
+Rewrite only when necessary.
+
+A rewrite is justified only when one of the following conditions is true:
+
+The existing code mixes responsibilities that must be separated for correctness.
+The code cannot support the new profile contract.
+The code blocks observability, graceful shutdown, testing, or profile isolation.
+The code contains a security issue that cannot be safely patched in place.
+The code is prototype-only and cannot be made production-grade without replacing its boundary.
+
+This principle is critical. The project must avoid destroying the hidden engineering value already present in Falafel.
+
+1.4 Source Systems and Their Roles
+
+The project uses several source systems, but each has a different role.
+
+Falafel is the core. Its gateway, profile runtime structure, transport abstractions, worker-related logic, and existing production-oriented details should be preserved wherever possible.
+
+mhr-cfw is a reference system for Google-fronted connectivity, Apps Script relay behavior, Cloudflare Worker integration, multi-deployment configuration, test-SNI workflow, and user-facing configuration concepts. Its guide describes a model where the local client connects through Google-facing TLS with SNI = www.google.com, while the encrypted HTTP Host header targets script.google.com; the Google edge then forwards to Apps Script.
+
+TeleBridge is a reference design for opaque stream transport, especially Telegram. It must be treated as an independent module or service, not as a patch inside the mhr profile. The TeleBridge document explicitly states that the system should act as a transport bridge, not as an MTProto decoder, Web Telegram simulator, or Telegram client.
+
+The Big Worm / MegaWorm code is a useful prototype for SOCKS5 ingress, uTLS-based dialing, endpoint scanning, and HTTP/2 streaming, but its responsibilities must be separated before production use. Its gateway already includes useful techniques such as SOCKS5 parsing, connection limiting, TCP tuning, stack-buffer use during handshake, and deadline handling. These details should be preserved where applicable rather than rewritten casually.
+
+1.5 Product Scope
+
+The product scope includes the following:
+
+A local gateway with HTTP CONNECT and SOCKS5 support.
+
+A profile manager that can select and initialize one profile at runtime.
+
+A configuration system that supports profile-specific settings while keeping shared runtime settings consistent.
+
+A Windows GUI for profile selection, config editing, start/stop actions, and log viewing.
+
+A CLI/runtime mode for testing and automation.
+
+A reusable transport interface for all profiles.
+
+A TeleBridge module for opaque stream transport, especially Telegram-style SOCKS5 traffic.
+
+A finalizer/relay model for profiles that need a remote egress node.
+
+Health checks, diagnostics, structured logs, and profile-level status reporting.
+
+Unit, integration, failure-mode, and soak testing.
+
+1.6 Non-Scope
+
+The following are explicitly outside the product scope unless later approved:
+
+Implementing a Telegram client.
+
+Decoding, modifying, or re-encoding MTProto.
+
+Building a Web Telegram translator.
+
+Turning any relay or finalizer into a public open proxy.
+
+Adding UDP, QUIC, ICMP, or IPv6 tunneling in the MVP.
+
+Putting heavy cryptography, buffering, or session coordination inside lightweight edge workers.
+
+Making the GUI responsible for network logic.
+
+Replacing working Falafel internals without a concrete reason.
+
+The Telegram-related design must treat Telegram traffic as an opaque stream. The TeleBridge document makes the same decision: the correct intervention point is transport, not semantic conversion of Telegram protocol messages.
+
+1.7 Control Plane and Data Plane Separation
+
+The system must clearly separate control plane and data plane.
+
+The control plane includes:
+
+Configuration loading.
+Profile selection.
+Endpoint discovery.
+Script or worker selection.
+Ticket generation.
+Authentication metadata.
+Health checks.
+Logging and diagnostics.
+Profile lifecycle management.
+
+The data plane includes:
+
+User traffic.
+TCP streams.
+SOCKS5 streams.
+HTTP CONNECT tunnels.
+Full-duplex byte pumping.
+Relay-to-target egress.
+Backpressure handling.
+Connection lifetime management.
+
+This separation is mandatory.
+
+Google Apps Script can be useful for control-plane bootstrap, legacy HTTP relay behavior, and fallback workflows. It must not be treated as the general-purpose full-duplex stream engine for every protocol.
+
+The mhr-cfw guide explicitly notes that Apps Script only understands HTTP request/response well, and that non-HTTP protocols such as MTProto, IMAP, SSH, and raw TCP cannot simply pass through it as real tunneled streams without another component.
+
+Therefore, Apps Script may be used for:
+
+Legacy HTTP/HTTPS relay mode.
+Deployment bootstrap.
+Ticket acquisition.
+Endpoint discovery.
+Compatibility fallback.
+
+Apps Script must not be the primary data plane for long-lived opaque streams in the new architecture.
+
+1.8 Profile Map
+1.8.1 postchiha
+
+The postchiha profile remains part of the product.
+
+Its purpose is to preserve and formalize the existing Postchiha connection model. The profile should be cleaned, documented, and tested, but not mixed with the mhr_bridge or TeleBridge logic.
+
+Required direction:
+
+Keep the profile boundary.
+Preserve working Falafel implementation details.
+Move reusable logic into shared packages only when clearly beneficial.
+Define exact worker/finalizer contracts.
+Add profile-specific integration tests.
+Avoid changing behavior during the first refactor phase.
+
+1.8.2 reality_server
+
+The reality_server profile remains an independent profile.
+
+Its purpose is to support the existing Reality/Xray-style path as a clean, selectable runtime option. It should not inherit mhr-cfw assumptions, Apps Script assumptions, or TeleBridge-specific session logic.
+
+Required direction:
+
+Keep it separate.
+Expose it through the shared profile runtime interface.
+Keep configuration minimal and explicit.
+Preserve existing working behavior.
+Add smoke tests and config validation.
+
+1.8.3 mhr_bridge
+
+The mhr_bridge profile is inspired by mhr-cfw.
+
+Its role is to implement Google-fronted and Worker-assisted connectivity using a clean Go-native profile. It may include several internal modes:
+
+legacy_gas_json
+bootstrap_worker
+direct_worker
+fallback_gas
+
+The key rule is that this profile may use Apps Script as a relay for ordinary HTTP/HTTPS flows or as a control-plane helper, but it must not be forced to carry all opaque streams through Apps Script.
+
+The profile should reuse concepts from mhr-cfw:
+
+Google IP / front domain configuration.
+SNI testing.
+Multiple deployment IDs.
+Auth key configuration.
+Worker fallback.
+Pre-warm behavior.
+Health-aware endpoint selection.
+
+1.8.4 cdn_finalizer
+
+The cdn_finalizer profile is a separate profile.
+
+It covers the path:
+
+Local Client → configured domain/IP behind CDN → CDN edge → foreign VPS finalizer → target
+
+This profile must not be merged into mhr_bridge, because its trust boundary, endpoint model, TLS behavior, operational assumptions, and finalizer contract are different.
+
+Required direction:
+
+Implement as a separate ProfileRuntime.
+Use a dedicated finalizer protocol.
+Require authentication.
+Require replay protection.
+Require destination policy.
+Support full-duplex stream handling.
+Add fake-finalizer integration tests before real deployment tests.
+
+1.9 TeleBridge Placement
+
+TeleBridge must be implemented as an independent module under the Falafel runtime, not as an internal feature of mhr_bridge.
+
+Its core path is:
+
+Telegram App → Local SOCKS5 Listener → Session Manager → Carrier Adapter → Relay Node → TCP Egress → Telegram DC
+
+The TeleBridge design document defines the same base flow and states that the system should accept SOCKS5, create sessions, select a carrier, authenticate routing metadata, and relay the stream to TCP egress.
+
+TeleBridge should initially support:
+
+SOCKS5 TCP CONNECT ingress.
+Session lifecycle management.
+HTTP/2 POST streaming carrier.
+Relay authentication.
+Replay protection.
+TCP egress with allowlist.
+Structured metrics.
+Graceful shutdown.
+
+WebSocket can be added as the second carrier. gRPC bidirectional streaming can be considered later for controlled environments.
+
+UDP ASSOCIATE is not part of the MVP.
+
+1.10 Module Boundary Model
+
+The target architecture should use the following boundaries:
+
+cmd/falafel-gui
+Windows GUI entrypoint.
+
+cmd/falafel-cli
+CLI entrypoint for diagnostics, testing, and headless execution.
+
+internal/app
+Application bootstrap, lifecycle, dependency wiring.
+
+internal/config
+Configuration schema, validation, migration, and secure storage helpers.
+
+internal/gateway
+HTTP CONNECT and SOCKS5 ingress. The gateway normalizes incoming connections and hands them to the active profile runtime.
+
+internal/profile
+Common profile interfaces and profile registry.
+
+internal/profile/postchiha
+Postchiha runtime implementation.
+
+internal/profile/reality
+Reality runtime implementation.
+
+internal/profile/mhrbridge
+mhr-cfw-inspired runtime implementation.
+
+internal/profile/cdnfinalizer
+CDN-to-finalizer runtime implementation.
+
+internal/telebridge
+Opaque stream transport module.
+
+internal/transport
+Shared stream dialer, pump, TLS, HTTP/2, WebSocket, and socket utilities.
+
+internal/endpoint
+Endpoint provider, health-aware selection, scanner integration, and reporting.
+
+internal/auth
+Envelope, AEAD metadata, key ID, nonce, token TTL, replay cache.
+
+internal/observability
+Logs, metrics, events, health status, diagnostic snapshots.
+
+The gateway must not directly import profile-specific implementation packages. It should depend on interfaces only.
+
+1.11 Required Runtime Interfaces
+
+The following contracts should be introduced early, with minimal disruption to existing Falafel code.
+
+type ProfileRuntime interface {
+    Name() string
+    Start(ctx context.Context) error
+    Stop(ctx context.Context) error
+    DialStream(ctx context.Context, req StreamRequest) error
+    Health(ctx context.Context) ProfileHealth
+}
+type StreamRequest struct {
+    ID         string
+    Ingress    string
+    TargetHost string
+    TargetPort int
+    ClientConn net.Conn
+    Metadata   map[string]string
+}
+type EndpointProvider interface {
+    Pick(ctx context.Context, purpose string) (Endpoint, error)
+    Report(ctx context.Context, endpoint Endpoint, result DialResult)
+}
+type StreamCarrier interface {
+    Name() string
+    Open(ctx context.Context, spec StreamSpec, rw io.ReadWriteCloser) error
+    Health(ctx context.Context) CarrierHealth
+}
+type AuthCodec interface {
+    SealRoute(meta RouteMeta) (string, error)
+    OpenRoute(token string) (RouteMeta, error)
+}
+
+These interfaces must be introduced as compatibility layers first. The first refactor phase must not change profile behavior. It should only make the existing behavior injectable, observable, and testable.
+
+1.12 Falafel Preservation Rule
+
+Falafel’s existing code is the baseline.
+
+When developer tasks are written in later chapters, every task that touches existing Falafel code must classify its action as one of the following:
+
+Keep as-is.
+Move without behavior change.
+Wrap with interface.
+Extract reusable utility.
+Patch small defect.
+Refactor with behavior-preserving tests.
+Replace with new implementation.
+
+Any replacement must include:
+
+Reason for replacement.
+Existing behavior summary.
+Compatibility requirement.
+Migration note.
+Regression test.
+Rollback path.
+
+No developer should rewrite a working Falafel path merely because a cleaner design is possible. Clean architecture is valuable only if it preserves the operational behavior that already works.
+
+1.13 Engineering Principles
+
+The project must follow these engineering principles:
+
+Profile isolation is mandatory.
+
+Control plane and data plane must remain separate.
+
+Every long-lived stream must have a lifecycle.
+
+Every session must have timeout, cancellation, metrics, and cleanup.
+
+Every relay/finalizer must require authentication.
+
+Every relay/finalizer must enforce destination policy.
+
+No component may become an unauthenticated open proxy.
+
+Workers must remain lightweight.
+
+Heavy buffering, crypto loops, session maps, and large payload coordination must stay outside lightweight workers.
+
+Logs must not expose payloads, raw tokens, secrets, or sensitive target metadata.
+
+The GUI must orchestrate the runtime; it must not implement transport logic.
+
+Existing Falafel behavior must be preserved unless a specific design decision says otherwise.
+
+1.14 Security Principles
+
+The MVP must include basic but serious security boundaries.
+
+Authentication must exist between client and remote relay/finalizer.
+
+Routing metadata must be protected.
+
+Tokens must expire.
+
+Replay must be rejected.
+
+Secrets must not be hardcoded in production builds.
+
+Private key material must not be logged.
+
+Destination allowlists must exist on relays and finalizers.
+
+Private IP ranges should be denied by default unless a profile explicitly allows them.
+
+TLS verification must not be disabled in production without an explicit safe alternative such as certificate pinning or a custom verifier.
+
+The current prototype pattern of using InsecureSkipVerify may be useful during controlled experiments, but it must not become the production default.
+
+1.15 Observability Requirements
+
+The runtime must expose enough information to debug failures without leaking sensitive data.
+
+Minimum required events:
+
+Application started.
+Profile selected.
+Profile started.
+Profile stopped.
+Gateway listener started.
+Connection accepted.
+Connection rejected.
+Stream opened.
+Stream closed.
+Endpoint selected.
+Endpoint degraded.
+Relay authentication failed.
+Replay rejected.
+Target denied by policy.
+Health check failed.
+
+Minimum required counters:
+
+Active streams.
+Total streams opened.
+Total streams failed.
+Bytes uploaded.
+Bytes downloaded.
+Endpoint failure count.
+Auth failure count.
+Replay rejection count.
+Profile health state.
+Average stream open latency.
+Average relay dial latency.
+
+GUI log display should show high-level operational events. Developer/debug logs can remain available through CLI or log-level configuration.
+
+1.16 MVP Acceptance Criteria
+
+The MVP is acceptable only if all of the following are true:
+
+The application starts on Windows.
+
+The user can select a profile.
+
+The user can edit and save profile configuration.
+
+The local gateway starts and stops cleanly.
+
+Logs are visible in the GUI.
+
+postchiha is available through the new profile runtime without losing current behavior.
+
+reality_server is available through the new profile runtime without losing current behavior.
+
+mhr_bridge has at least one working test path using a fake or controlled endpoint.
+
+cdn_finalizer can pass a TCP stream through a fake finalizer in integration tests.
+
+TeleBridge can pass a fake Telegram-like TCP stream through SOCKS5 → carrier → relay → fake TCP egress.
+
+All streams clean up after close.
+
+No session leaks goroutines during failure tests.
+
+No relay accepts unauthenticated traffic.
+
+No finalizer behaves as an open proxy.
+
+The project has unit tests, integration tests, and at least one soak test profile.
+
+1.17 Chapter-Level Developer Tasks
+
+The tasks for this chapter are documentation and architecture-control tasks, not code implementation tasks.
+
+Task 1: Create the architecture decision record for using Falafel as the core runtime.
+
+Task 2: Create the profile inventory table: existing profile name, source package, current behavior, target behavior, reuse strategy, and risk level.
+
+Task 3: Create the “Falafel Preservation Register.” Every major existing component must be marked as keep, move, wrap, refactor, or replace.
+
+Task 4: Define the initial ProfileRuntime, StreamRequest, EndpointProvider, AuthCodec, and StreamCarrier interfaces as draft contracts.
+
+Task 5: Define the control-plane/data-plane split for each profile.
+
+Task 6: Define the profile ownership map: which package owns which responsibility.
+
+Task 7: Define the initial MVP acceptance checklist.
+
+Task 8: Define the testing categories that later chapters must implement.
+
+Task 9: Create the first risk register.
+
+Task 10: Freeze the chapter as the baseline for Chapter 2.
+
+1.18 Risk Register
+
+Initial risks:
+
+Risk 1: Rewriting too much Falafel code and losing working behavior.
+
+Mitigation: enforce the Falafel Preservation Rule and require regression tests for every changed path.
+
+Risk 2: Mixing mhr_bridge and cdn_finalizer into one unclear profile.
+
+Mitigation: keep them separate from day one.
+
+Risk 3: Treating Apps Script as a universal stream engine.
+
+Mitigation: restrict Apps Script to legacy relay, bootstrap, and fallback roles.
+
+Risk 4: TeleBridge becoming a Telegram protocol project.
+
+Mitigation: enforce opaque stream transport only.
+
+Risk 5: Worker-side complexity increasing resource usage and instability.
+
+Mitigation: keep workers thin and move session state to finalizer/relay where appropriate.
+
+Risk 6: Relay or finalizer becoming an open proxy.
+
+Mitigation: require auth, replay protection, and destination policy.
+
+Risk 7: GUI becoming tightly coupled to transport code.
+
+Mitigation: GUI talks only to app service APIs.
+
+Risk 8: Insufficient tests for long-lived streams.
+
+Mitigation: add soak, failure, and fake endpoint tests before real deployment tests.
+
+1.19 Roadmap of Later Chapters
+
+Chapter 2: Existing Code Inventory and Technical Audit
+Chapter 3: Falafel Core Runtime and Interface Stabilization
+Chapter 4: Configuration Schema and Profile Manager
+Chapter 5: Gateway Architecture: HTTP CONNECT and SOCKS5
+Chapter 6: Postchiha and Reality Profile Refactor
+Chapter 7: mhr_bridge Profile Design and Implementation
+Chapter 8: cdn_finalizer Profile Design and Implementation
+Chapter 9: TeleBridge Module and Telegram Opaque Stream Path
+Chapter 10: Authentication, Envelope, Replay Protection, and Policy
+Chapter 11: Observability, Logging, Health, and Diagnostics
+Chapter 12: Windows GUI and Runtime UX
+Chapter 13: Testing Strategy: Unit, Integration, Failure, Soak, Acceptance
+Chapter 14: Packaging, Release, Deployment Guide, and Operations Runbook
+
+1.20 Chapter 1 Final Decision
+
+The project will be implemented as a Falafel-centered profile runtime.
+
+Falafel remains the foundation.
+
+mhr-cfw contributes ideas and reference behavior.
+
+TeleBridge becomes an independent opaque stream module.
+
+Apps Script remains useful but must not become the general stream data plane.
+
+The CDN-to-finalizer path becomes its own profile.
+
+Existing Falafel code must be preserved, moved, wrapped, or refactored carefully. Rewriting is the exception, not the default.
+
+This decision is the baseline for the rest of the roadmap.

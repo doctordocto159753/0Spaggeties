@@ -1,0 +1,1405 @@
+Chapter 13 — Testing Strategy: Unit, Integration, Failure, Soak, Security, GUI, and Acceptance
+13.1 Purpose of This Chapter
+
+This chapter defines the complete testing strategy for the unified Falafel-based product.
+
+The system is no longer a single proxy binary. It now contains a runtime, a GUI, multiple profiles, local gateways, Apps Script compatibility, Worker streaming, CDN finalizers, TeleBridge relay nodes, auth codecs, replay caches, endpoint pools, diagnostics, metrics, and deployment artifacts.
+
+A few unit tests are not enough.
+
+The testing system must become a release gate.
+
+No profile should be considered production-ready until it passes:
+
+Unit tests.
+
+Integration tests.
+
+Fake endpoint tests.
+
+Failure-mode tests.
+
+Security tests.
+
+Regression tests.
+
+Soak tests.
+
+GUI/controller tests.
+
+Packaging smoke tests.
+
+Acceptance tests.
+
+TeleBridge’s own architecture document explicitly requires unit tests for SOCKS5 parsing, integration tests with a fake Telegram DC, soak tests with 30–100 long-lived streams, failure tests for relay reset/auth rejection/target refused/idle timeout/shutdown, and separate carrier tests for HTTP/2 and WebSocket.
+
+That testing discipline becomes the baseline for the whole project.
+
+13.2 Core Decision
+
+Testing is part of the architecture.
+
+Every chapter before this created a subsystem. Chapter 13 defines how each subsystem proves correctness.
+
+The release rule is:
+
+No implementation is accepted because it “looks correct.” It is accepted only when its tests prove the required behavior and prove that existing Falafel behavior was not broken.
+
+This is especially important because existing Falafel code contains working details that must be preserved. Regression tests are not optional.
+
+13.3 Test Categories
+
+The project must use the following test categories:
+
+Unit tests
+Contract tests
+Integration tests
+Fake endpoint tests
+Failure-mode tests
+Security tests
+Soak tests
+Performance tests
+GUI tests
+Packaging tests
+Regression tests
+Acceptance tests
+
+Each category has a different purpose.
+
+Unit tests prove local logic.
+
+Contract tests prove interfaces between modules.
+
+Integration tests prove cooperating components.
+
+Fake endpoint tests prove external protocols without real deployment.
+
+Failure-mode tests prove clean behavior under breakage.
+
+Security tests prove auth, replay, policy, and redaction.
+
+Soak tests prove stability over time.
+
+Performance tests prove bounded overhead.
+
+GUI tests prove user-facing control and status.
+
+Packaging tests prove binaries and artifacts run.
+
+Regression tests prove existing Falafel behavior survived.
+
+Acceptance tests prove the MVP is deliverable.
+
+13.4 Test Directory Layout
+
+Recommended layout:
+
+tests/
+  unit/
+  integration/
+  failure/
+  security/
+  soak/
+  gui/
+  packaging/
+  acceptance/
+
+internal/*/*_test.go
+server/*/*_test.go
+cmd/*/*_test.go
+
+testkit/
+  fakegas/
+  fakeworker/
+  fakefinalizer/
+  faketelegram/
+  fakexray/
+  fakecdn/
+  socksclient/
+  httpproxyclient/
+  certs/
+  nettest/
+  leakcheck/
+  fixtures/
+
+Unit tests should stay near packages.
+
+Cross-component tests can live under tests/.
+
+Shared fake servers and clients should live under testkit/.
+
+Do not duplicate fake endpoint logic in each package.
+
+13.5 Test Modes
+
+The project should define explicit test modes.
+
+short
+integration
+security
+soak
+packaging
+all
+
+Suggested commands:
+
+go test ./...
+
+go test ./... -short
+
+go test ./tests/integration/... -run TestIntegration
+
+go test ./tests/security/... -run TestSecurity
+
+go test ./tests/soak/... -run TestSoak -count=1
+
+go test ./tests/acceptance/... -run TestMVP
+
+Soak tests must not run during normal short tests.
+
+Network-dependent tests must use fake local endpoints unless explicitly marked external.
+
+No test should require real Apps Script, real Cloudflare Worker, real CDN, or real Telegram by default.
+
+13.6 Toolchain Gate
+
+Before refactoring continues, the project needs a reproducible toolchain.
+
+Required:
+
+Pinned Go version.
+
+Documented build tags.
+
+Dependency cache strategy.
+
+Offline-friendly test mode.
+
+CI command list.
+
+If the repository keeps go 1.26, CI must install that toolchain explicitly. If the project wants easier local reproducibility, evaluate whether the code can target a currently available stable Go version without losing required features.
+
+Release gate:
+
+go test ./... must run on a clean machine using the documented toolchain.
+
+No developer-specific dependency state may be required.
+
+13.7 Regression Test Policy
+
+Regression tests are mandatory because the existing Falafel behavior must be preserved.
+
+Every refactor of an existing Falafel package must answer:
+
+What behavior is preserved?
+
+Which test proves it?
+
+Which test would fail if we broke it?
+
+The following existing behavior must remain covered:
+
+HTTP CONNECT gateway parsing.
+
+Gateway timeout behavior.
+
+Gateway context cancellation.
+
+Transport pump full-duplex behavior.
+
+Half-close behavior.
+
+Buffer pool behavior.
+
+Config validation.
+
+Public bind protection.
+
+Secret redaction.
+
+Postchiha envelope behavior.
+
+Postchiha replay behavior.
+
+Postchiha worker retry behavior.
+
+Reality lazy start.
+
+Reality close behavior.
+
+Xray config generation.
+
+Share-reality generation.
+
+Worker pool scoring and cooldown.
+
+The default assumption after any regression failure is that the refactor broke something. Do not rewrite tests to fit new behavior unless the architecture explicitly changed that behavior.
+
+13.8 Unit Tests
+
+Unit tests must be fast, deterministic, and local.
+
+They should not use:
+
+External network.
+
+Real Apps Script.
+
+Real Cloudflare Worker.
+
+Real CDN.
+
+Real Telegram.
+
+Real Xray unless under a specific integration tag.
+
+Unit test targets:
+
+config
+profile registry
+runtime state
+gateway parsing
+SOCKS5 parser
+transport pump
+auth codec
+replay cache
+policy engine
+redaction
+endpoint pools
+script pools
+SNI pool
+route classifier
+diagnostics registry
+GUI view models
+
+Unit tests should run in go test ./... -short.
+
+13.9 Gateway Unit Tests
+
+HTTP CONNECT tests:
+
+valid CONNECT parses target
+malformed request returns 400
+non-CONNECT rejected
+oversized header rejected
+missing port rejected
+invalid port rejected
+dial failure returns 502
+dial timeout returns 502
+success returned only after upstream stream is established
+client close cancels dial
+runtime shutdown closes listener
+
+SOCKS5 tests:
+
+no-auth negotiation succeeds
+unsupported auth methods rejected
+username/password auth succeeds
+username/password auth fails
+IPv4 CONNECT parses
+domain CONNECT parses
+IPv6 CONNECT parses
+BIND rejected
+UDP ASSOCIATE rejected
+unknown address type rejected
+invalid port rejected
+malformed packet rejected
+success sent only after upstream stream is established
+
+The SOCKS5 parser must cover IPv4, domain, and IPv6 because the TeleBridge architecture explicitly requires these address types in acceptance tests.
+
+Big Worm’s gateway prototype already demonstrates useful SOCKS5 parsing for IPv4, domain, and IPv6, plus bounded connection handling and stack-buffer handshake work. Those details are useful, but Falafel’s final tests must verify the behavior through the new gateway boundary, not through the old prototype shape.
+
+13.10 Transport Pump Unit Tests
+
+Pump tests:
+
+client-to-upstream copy works
+upstream-to-client copy works
+full-duplex copy works
+half-close client write side
+half-close upstream write side
+context cancellation stops both directions
+EOF is not logged as error
+closed connection is classified safely
+buffer pool is reused
+large payload does not allocate unbounded memory
+
+No profile-specific logic may enter pump tests.
+
+The pump must remain profile-neutral.
+
+13.11 Config Tests
+
+Config tests:
+
+existing Falafel configs load
+postchiha config validates
+reality_server config validates
+mhr_bridge legacy config validates
+mhr_bridge bootstrap_worker config validates
+mhr_bridge direct_worker config validates
+mhr_bridge direct_google config validates
+cdn_finalizer config validates
+telebridge client config validates
+telebridge relay config validates
+unknown profile rejected
+deprecated profile rejected
+raw secret rejected
+public bind rejected without opt-in
+SOCKS5 public no-auth rejected
+TLS insecure rejected in production
+
+Migration tests:
+
+old config version migrates safely
+unsupported config version rejected
+old mhr-style single script_id normalizes to list
+duplicate script IDs de-duplicate
+raw auth_key in YAML rejected
+13.12 Auth, Replay, and Policy Tests
+
+Auth tests:
+
+valid token opens
+tampered token rejected
+wrong associated data rejected
+wrong purpose rejected
+wrong audience rejected
+expired token rejected
+future token rejected
+excessive TTL rejected
+unknown key rejected
+wrong key rejected
+oversized token rejected
+unsupported version rejected
+
+Replay tests:
+
+first nonce accepted
+second nonce rejected
+expired nonce purged
+namespace separation works
+max entries enforced
+replay cache fail-closed works
+
+Policy tests:
+
+allowed port passes
+disallowed port rejects
+private IP rejects
+loopback rejects
+link-local rejects
+multicast rejects
+malformed host rejects
+allowed CIDR passes
+resolved private IP rejects
+domain suffix allowlist works
+
+TeleBridge requires replay cache, expiry, key ID, nonce, and allowlist/policy before production; its design document specifically calls out timestamp-only metadata as insufficient and requires ExpiresAt and replay cache.
+
+13.13 mhr_bridge Tests
+
+mhr_bridge needs a large test set because it has multiple modes.
+
+Script pool tests:
+
+single script selected
+multiple scripts round-robin
+cooldown excludes failed script
+all scripts in cooldown fails
+429 triggers cooldown
+quota-like response triggers cooldown
+auth failure hard-fails script
+script ID masking works
+
+GAS client tests:
+
+fake GAS receives expected auth
+fake GAS receives expected method
+fake GAS receives expected URL
+hop-by-hop headers stripped
+Brotli stripped when configured
+request body size cap enforced
+response body size cap enforced
+non-200 maps to typed error
+quota response triggers cooldown
+
+Direct Google tests:
+
+direct host policy allows configured host
+unknown host rejected
+SNI pool rotates
+disabled SNI skipped
+test-sni records success
+test-sni records failure
+google_ip selected from pool
+
+Worker tests:
+
+endpoint pool selects healthy endpoint
+failed endpoint enters cooldown
+bootstrap ticket required
+expired ticket rejected
+replay ticket rejected
+direct worker stream echoes bytes
+worker stream error maps to typed error
+
+Router tests:
+
+Google-owned host routes direct
+configured direct host routes direct
+legacy mode routes compatible HTTP/HTTPS to GAS
+raw SOCKS5 opaque stream is not sent to GAS JSON
+bootstrap mode routes to Worker
+direct_worker mode routes to Worker
+private target rejected
+
+The mhr guide’s limitation section states that Apps Script request/response relay does not support WebSocket and cannot carry raw non-HTTP protocols such as MTProto, IMAP, SSH, or raw TCP as true streams. Tests must enforce that mhr_bridge does not silently route such opaque streams into legacy GAS JSON.
+
+13.14 mhr Authenticity Tests
+
+These tests specifically protect the original mhr-cfw identity.
+
+Required tests:
+
+google_ip remains distinct from front_domain
+front_domain remains distinct from gas_host
+script_id remains distinct from auth_key_env
+single script_id and script_ids both normalize correctly
+test-sni works using google_ip and front_domain
+scan-ips produces ranked candidates
+legacy GAS path uses Apps Script-style request/response contract
+direct Google path bypasses Apps Script
+direct hosts bypass Apps Script quota path
+SOCKS5 raw TCP requires upstream stream-capable path
+
+The mhr guide documents the CLI fields script_id, auth_key, google_ip, front_domain, listen_host, listen_port, socks5_port, and verify_ssl, and it also documents test, scan-ips, and test-sni as operational commands.
+
+13.15 cdn_finalizer Tests
+
+Client tests:
+
+endpoint pool selects healthy endpoint
+disabled endpoint skipped
+cooldown excludes endpoint
+route token generated
+route token includes finalizer audience
+HTTP/2 stream opens
+finalizer rejection maps to typed error
+
+Server tests:
+
+/health returns safe status
+/stream rejects missing token
+/stream rejects invalid token
+/stream rejects expired token
+/stream rejects replay token
+/stream rejects wrong audience
+policy rejects private IP
+policy rejects loopback
+policy rejects disallowed port
+fake target receives bytes
+fake target response returns to client
+
+Integration tests:
+
+HTTP CONNECT gateway → cdn_finalizer → fake finalizer → fake target
+SOCKS5 gateway → cdn_finalizer → fake finalizer → fake target
+endpoint failover works
+target closes first
+client closes first
+idle timeout closes session
+shutdown drains sessions
+
+Security tests:
+
+no open proxy without token
+no raw token in logs
+no raw payload in logs
+no raw target when redaction enabled
+TLS verification enabled by default
+insecure TLS rejected in production
+13.16 TeleBridge Tests
+
+TeleBridge tests are mandatory before claiming Telegram-path readiness.
+
+Unit tests:
+
+SessionManager opens session
+SessionManager closes session
+state transitions valid
+TTL cleanup works
+max concurrent enforced
+idle timeout works
+drain timeout works
+bytes counters update
+
+Carrier tests:
+
+HTTP/2 carrier opens stream
+HTTP/2 relay rejects wrong method
+HTTP/2 relay rejects missing token
+HTTP/2 stream carries bytes both directions
+WebSocket carrier tests when implemented
+carrier open timeout works
+
+Relay tests:
+
+auth reject
+replay reject
+policy reject
+target refused
+target timeout
+relay reset
+idle timeout
+shutdown
+
+Fake Telegram DC integration:
+
+start fake Telegram DC
+start TeleBridge relay
+start TeleBridge client
+connect through SOCKS5
+send payload
+receive response
+verify checksum both directions
+
+The TeleBridge document explicitly requires a fake Telegram DC integration test where a client connects to SOCKS5, sends payload, relay connects to fake DC, response returns, and checksums validate both directions.
+
+Soak tests:
+
+30 long-lived streams for 30 minutes
+100 streams for 15 minutes
+random reconnects
+random target disconnects
+random relay resets
+large payload transfer
+small frequent messages
+goroutine count stable
+memory stable
+active_sessions accurate
+
+The TeleBridge document explicitly sets the soak target at 30–100 long-lived connections for 30 minutes while monitoring goroutines, memory, and active sessions.
+
+13.17 Postchiha Tests
+
+Postchiha tests are primarily regression and contract tests.
+
+Required preservation tests:
+
+outer envelope format unchanged
+inner envelope format unchanged
+outer envelope does not expose final target
+inner envelope contains final target for finalizer
+outer and inner secrets remain separate
+replay cache rejects duplicate
+length-prefixed envelope frame is first bytes sent
+worker retry behavior unchanged
+worker failure reported to pool
+edge route ID remains opaque
+direct-edge mode only when capability allows it
+CloseWrite behavior preserved
+
+Integration tests:
+
+fake Postchi worker receives envelope
+fake edge/finalizer receives inner payload
+non-2xx worker response fails stream establishment
+retry selects second worker
+context cancellation cleans up pipe
+
+Security tests:
+
+outer route metadata does not include target host
+inner secret not logged
+outer secret not logged
+target hidden in logs
+finalizer locator not exposed in laptop config if forbidden
+13.18 Reality Tests
+
+Reality tests:
+
+config validates
+missing UUID env rejected
+missing public key env rejected
+missing short ID env rejected
+Xray config generated correctly
+noxray test mode works
+lazy start before first dial
+first dial starts engine once
+concurrent first dials start engine once
+start failure cached
+Close before first dial works
+Close after first dial closes engine
+Dial after close returns ErrClosed
+share-reality still works
+
+Security tests:
+
+UUID not logged
+public key not logged
+short ID not logged
+Xray JSON not emitted in GUI status
+share package does not include server private material
+13.19 GUI Tests
+
+GUI backend tests:
+
+LoadConfig returns sanitized view model
+SaveConfig validates before write
+Start calls runtime controller
+Stop calls runtime controller
+Status redacts sensitive fields
+RecentEvents redacts sensitive fields
+RunDiagnostic returns sanitized result
+ExportSupportBundle excludes secrets
+
+View-model tests:
+
+mhr_bridge keeps google_ip/front_domain/gas_host separate
+cdn_finalizer keeps dial_addr/tls_server_name/http_authority separate
+Postchiha keeps outer and inner secret env fields separate
+Reality share action uses backend share service
+MITM warning appears only when mode requires MITM
+public bind warning appears
+SOCKS5 public no-auth is blocked
+
+Frontend flow tests:
+
+first-run wizard creates valid config
+profile selection updates active_profile
+Start disabled with invalid config
+Stop disabled when stopped
+logs page shows events
+diagnostics page runs fake diagnostic
+support bundle button works
+
+Security tests:
+
+GUI never shows raw auth key
+GUI never shows raw worker secret
+GUI never shows raw route token
+GUI never shows CA private key
+GUI masks script IDs
+GUI support bundle excludes secrets
+13.20 Observability Tests
+
+Event tests:
+
+runtime.started emitted
+gateway.listen_started emitted
+profile.health_degraded emitted
+auth.token_rejected emitted
+policy.target_denied emitted
+telebridge.replay_rejected emitted
+mhr.script_cooldown emitted
+
+Metric tests:
+
+stream_open_total increments
+stream_fail_total increments
+active_streams gauge changes
+bytes_up/down increment
+auth_fail_total increments
+replay_reject_total increments
+policy_reject_total increments
+
+Redaction tests:
+
+no secret in logs
+no route token in logs
+no payload in logs
+no full script ID in logs
+no full target host when redaction enabled
+no target host metric label
+
+TeleBridge’s document states that production readiness requires structured logs without raw payload/sensitive targets and metrics for active sessions, session opens/fails, bytes, carrier latency, relay dial latency, auth failures, replay rejections, and idle timeouts.
+
+13.21 Failure-Mode Tests
+
+Failure tests must be explicit.
+
+Gateway failures:
+
+port already in use
+client closes during handshake
+client closes during dial
+malformed CONNECT
+malformed SOCKS5
+dial timeout
+runtime shutdown during active stream
+
+mhr_bridge failures:
+
+Apps Script unreachable
+Apps Script auth rejected
+script quota response
+all scripts in cooldown
+Worker unreachable
+Worker auth rejected
+SNI all failed
+direct host denied
+opaque stream attempted through GAS
+
+cdn_finalizer failures:
+
+endpoint unavailable
+TLS failure
+auth reject
+replay reject
+policy reject
+target refused
+target timeout
+finalizer overload
+
+TeleBridge failures:
+
+relay reset
+endpoint unavailable
+auth reject
+target refused
+idle timeout
+shutdown
+half-close
+
+The TeleBridge document explicitly lists relay reset, endpoint unavailable, auth reject, target refused, idle timeout, and shutdown as required failure-mode tests.
+
+Postchiha failures:
+
+worker non-2xx
+edge rejects envelope
+replay duplicate
+finalizer unavailable
+timeout before stream established
+
+Reality failures:
+
+Xray binary missing
+Xray start failure
+invalid server config
+dial after close
+13.22 Security Test Suite
+
+Security tests are release blockers.
+
+Required suite:
+
+raw secrets rejected in YAML
+env var references accepted
+route token tampering rejected
+expired token rejected
+future token rejected
+replay token rejected
+wrong audience rejected
+wrong purpose rejected
+unknown key rejected
+private target rejected
+loopback target rejected
+link-local target rejected
+public bind without opt-in rejected
+public SOCKS5 without auth rejected
+insecure TLS rejected in production
+MITM disabled by default
+CA private key excluded from support bundle
+payload never logged
+route token never logged
+full script ID never logged
+
+Remote open-proxy tests:
+
+cdn_finalizer rejects unauthenticated stream
+telebridge relay rejects unauthenticated stream
+worker stream rejects missing token
+finalizer denies disallowed target
+relay denies disallowed target
+
+TeleBridge’s design calls open proxy prevention a hard architectural line: relays need auth and allowlists, otherwise they will be abused.
+
+13.23 Soak Tests
+
+Soak tests must run outside normal short CI but before release.
+
+Minimum soak matrix:
+
+HTTP CONNECT + fake echo profile
+SOCKS5 + fake echo profile
+mhr_bridge direct_worker fake Worker
+cdn_finalizer fake finalizer
+TeleBridge fake Telegram DC
+
+Minimum durations:
+
+30 streams for 30 minutes
+100 streams for 15 minutes
+1 stream for 2 hours
+
+Metrics collected:
+
+goroutine count
+heap allocation
+RSS
+active streams
+bytes up/down
+stream open/fail count
+auth failures
+policy rejections
+endpoint failovers
+idle timeouts
+
+Pass criteria:
+
+no goroutine leak
+no unbounded memory growth
+active session count returns to zero
+no zombie sessions
+no unbounded channel growth
+shutdown completes within grace
+13.24 Performance Tests
+
+Performance tests should be modest and targeted.
+
+Test:
+
+gateway handshake latency
+SOCKS5 parse allocation count
+transport pump throughput
+route token seal/open latency
+replay cache lookup latency
+endpoint pool pick latency
+GUI event processing overhead
+
+Use Go benchmarks:
+
+go test ./internal/gateway -bench=.
+go test ./internal/auth -bench=.
+go test ./internal/transport -bench=.
+
+Important:
+
+Performance tests should protect against accidental regressions.
+
+They should not drive premature optimization.
+
+Big Worm contains useful low-allocation ideas, such as stack-buffer SOCKS5 handshake and single-allocation AES-GCM sealing; those ideas should be preserved where safe, but correctness and tests come first.
+
+13.25 Fake Endpoint Toolkit
+
+The project must provide fake endpoints.
+
+Fake GAS
+
+Simulates Apps Script.
+
+Features:
+
+auth success
+auth failure
+quota response
+429 response
+large body
+redirect
+malformed JSON
+slow response
+Fake Worker
+
+Simulates Worker stream endpoint.
+
+Features:
+
+health OK
+health fail
+bootstrap ticket accepted
+ticket expired
+stream echo
+stream reset
+auth reject
+Fake CDN Finalizer
+
+Simulates finalizer.
+
+Features:
+
+health
+auth
+replay
+policy
+TCP egress to fake target
+overload
+Fake Telegram DC
+
+Simulates Telegram-like TCP behavior.
+
+Features:
+
+echo
+delayed response
+server closes first
+client half-close
+long idle response
+large payload
+Fake Xray
+
+Simulates Reality engine behavior.
+
+Features:
+
+lazy start
+start failure
+dial success
+dial failure
+close
+
+These fake endpoints prevent real-world dependencies from polluting CI.
+
+13.26 External Test Policy
+
+External tests against real services are optional and must be explicitly marked.
+
+Build tag:
+
+external
+
+Example:
+
+go test -tags=external ./tests/external/...
+
+External tests may include:
+
+Real Apps Script deployment.
+
+Real Worker deployment.
+
+Real CDN finalizer.
+
+Real VPS finalizer.
+
+Real SNI probe.
+
+External tests must never be required for normal CI.
+
+They must not run automatically from GUI unless user explicitly starts diagnostics.
+
+13.27 CI Pipeline
+
+Recommended CI stages:
+
+lint
+unit
+race
+integration
+security
+gui-backend
+packaging-smoke
+
+Optional nightly:
+
+soak
+external
+
+Commands:
+
+go test ./... -short
+
+go test -race ./...
+
+go test ./tests/integration/...
+
+go test ./tests/security/...
+
+go test ./tests/gui/...
+
+go test ./tests/packaging/...
+
+Nightly:
+
+go test ./tests/soak/... -count=1 -timeout=3h
+
+CI must upload:
+
+Test logs.
+
+Coverage report.
+
+Race detector output.
+
+Support bundle from failed integration tests.
+
+13.28 Race Detector Policy
+
+Run race detector on:
+
+internal/app
+internal/gateway
+internal/transport
+internal/worker
+internal/mhrbridge
+internal/cdnfinalizer
+internal/telebridge
+internal/observability
+
+Race detector is especially important for:
+
+Session maps.
+
+Endpoint pools.
+
+Script pools.
+
+Replay cache.
+
+Metrics.
+
+Event sinks.
+
+Health loops.
+
+Scanner logic.
+
+Big Worm’s scanner prototype uses atomic.Value, cancellation contexts, wait groups, and a semaphore to manage concurrent IP probes. Similar code in the final project must pass race tests.
+
+13.29 Coverage Policy
+
+Target coverage:
+
+internal/auth: 90%+
+internal/policy: 90%+
+internal/gateway: 85%+
+internal/config: 85%+
+internal/telebridge: 80%+
+internal/cdnfinalizer: 80%+
+internal/mhrbridge: 75%+
+internal/profile wrappers: 75%+
+GUI backend: 75%+
+
+Coverage is not enough by itself.
+
+Security-critical packages need branch and negative-path coverage, not just line coverage.
+
+13.30 Test Data and Fixtures
+
+Fixtures should be stored under:
+
+testkit/fixtures/
+
+Fixture categories:
+
+configs/valid
+configs/invalid
+tokens/valid
+tokens/invalid
+certs/test-ca
+payloads/small
+payloads/large
+
+Rules:
+
+No real secrets.
+
+No real deployment IDs.
+
+No real private keys except generated test keys.
+
+All test certs clearly marked as test-only.
+
+No sensitive user data.
+
+13.31 Build Tags
+
+Recommended tags:
+
+noxray
+integration
+soak
+external
+gui
+devcrypto
+
+Rules:
+
+noxray allows Reality tests without real Xray.
+
+integration enables local fake endpoint integration tests.
+
+soak enables long-running tests.
+
+external enables real network tests.
+
+devcrypto enables deterministic test keys only in tests.
+
+Production build must not include dev-only bypasses.
+
+13.32 Acceptance Test Matrix
+
+The MVP acceptance matrix:
+
+A1 Runtime starts and stops on Windows.
+A2 Config loads and validates.
+A3 HTTP CONNECT gateway works.
+A4 SOCKS5 gateway works.
+A5 Postchiha profile builds through registry.
+A6 Reality profile builds through registry.
+A7 mhr_bridge legacy fake GAS path works.
+A8 mhr_bridge direct/Worker fake path works.
+A9 cdn_finalizer fake finalizer path works.
+A10 TeleBridge fake Telegram DC path works.
+A11 GUI can select profile and start runtime.
+A12 GUI shows logs/status.
+A13 Diagnostics run from GUI and CLI.
+A14 Support bundle exports sanitized data.
+A15 Security tests pass.
+A16 Soak test passes for at least one stream profile.
+
+No MVP release if any acceptance item fails.
+
+13.33 Release Gate
+
+A release candidate requires:
+
+unit tests pass
+integration tests pass
+security tests pass
+GUI backend tests pass
+packaging smoke tests pass
+race tests pass for concurrent packages
+support bundle redaction test pass
+at least one soak profile pass
+manual Windows smoke test pass
+
+For public or friend-sharing release:
+
+Reality share package test pass
+Windows installer/unzip smoke pass
+config migration test pass
+CA install/remove test if MITM included
+
+For stream-profile release:
+
+cdn_finalizer soak pass
+TeleBridge fake Telegram DC soak pass
+auth/replay/policy pass
+no open proxy test pass
+13.34 Manual Test Plan
+
+Manual tests are still useful for UX.
+
+Windows manual test:
+
+Launch GUI.
+Choose profile.
+Load config.
+Validate.
+Start.
+Observe proxy addresses.
+Open browser through HTTP proxy.
+Open SOCKS-aware test client through SOCKS5.
+Run diagnostics.
+Stop.
+Restart.
+Export support bundle.
+Close app.
+Reopen app.
+Config persists.
+
+mhr manual test:
+
+Enter Google IP.
+Enter front SNI.
+Enter GAS Host.
+Enter deployment ID.
+Set auth key env.
+Run Test Apps Script.
+Run Test SNI.
+Start runtime.
+Confirm logs show masked deployment ID.
+
+cdn manual test:
+
+Enter endpoint.
+Set secret env.
+Run health/auth/stream diagnostics.
+Start runtime.
+Verify fake stream works.
+
+TeleBridge manual test:
+
+Start fake relay.
+Start client.
+Configure SOCKS5 in test client.
+Run fake Telegram DC test.
+Confirm active session returns to zero.
+13.35 Bug Reproduction Harness
+
+Every production bug should become a test.
+
+Create:
+
+tests/regression/bugs/
+
+Naming:
+
+bug_YYYYMMDD_short_description_test.go
+
+Each bug test should include:
+
+Symptom.
+
+Root cause.
+
+Expected behavior.
+
+Regression assertion.
+
+No bug is closed until a test exists, unless it is purely documentation or environment-specific.
+
+13.36 Developer Tasks
+
+Task 13.1: Create testkit.
+
+Acceptance:
+
+Fake GAS, fake Worker, fake finalizer, fake Telegram DC, and helper clients compile.
+
+Task 13.2: Add test mode documentation.
+
+Acceptance:
+
+README lists short, integration, security, soak, and external commands.
+
+Task 13.3: Add gateway test suite.
+
+Acceptance:
+
+HTTP CONNECT and SOCKS5 parser tests pass.
+
+Task 13.4: Add auth/policy/replay suite.
+
+Acceptance:
+
+All negative auth and policy cases pass.
+
+Task 13.5: Add mhr_bridge fake endpoint tests.
+
+Acceptance:
+
+legacy GAS, direct, Worker, and bootstrap paths tested without real network.
+
+Task 13.6: Add cdn_finalizer fake finalizer tests.
+
+Acceptance:
+
+Client-to-finalizer-to-target stream works locally.
+
+Task 13.7: Add TeleBridge fake Telegram DC tests.
+
+Acceptance:
+
+SOCKS5 → relay → fake DC checksum test passes.
+
+Task 13.8: Add Postchiha regression tests.
+
+Acceptance:
+
+Existing envelope and replay behavior unchanged.
+
+Task 13.9: Add Reality regression tests.
+
+Acceptance:
+
+Lazy start and share-reality behavior preserved.
+
+Task 13.10: Add GUI backend tests.
+
+Acceptance:
+
+Status, config, diagnostics, and support bundle redaction pass.
+
+Task 13.11: Add soak tests.
+
+Acceptance:
+
+At least TeleBridge and cdn_finalizer soak tests exist behind soak tag.
+
+Task 13.12: Add CI pipeline.
+
+Acceptance:
+
+Unit, race, integration, security, and packaging smoke stages run.
+
+Task 13.13: Add acceptance test suite.
+
+Acceptance:
+
+MVP matrix can be run with one command.
+
+13.37 Non-Goals of This Chapter
+
+Do not require real external services for default tests.
+
+Do not test censorship behavior against real networks in CI.
+
+Do not make soak tests part of every local edit loop.
+
+Do not weaken production code to make tests easier.
+
+Do not add test-only bypasses outside build tags.
+
+Do not rewrite existing Falafel tests unnecessarily.
+
+Do not claim Telegram support without fake Telegram DC integration and soak results.
+
+Do not claim mhr authenticity without tests preserving Google IP/front SNI/GAS Host separation.
+
+13.38 Review Checklist
+
+Before Chapter 14 starts:
+
+Testkit exists.
+
+Fake endpoints exist.
+
+Unit test categories exist.
+
+Integration tests exist.
+
+Security tests exist.
+
+Failure-mode tests exist.
+
+Soak tests exist behind tag.
+
+GUI backend tests exist.
+
+Regression tests preserve Falafel behavior.
+
+mhr authenticity tests exist.
+
+TeleBridge fake Telegram DC test exists.
+
+cdn_finalizer fake finalizer test exists.
+
+Auth/replay/policy negative tests pass.
+
+No default test requires real external network.
+
+CI pipeline is documented.
+
+Acceptance matrix is runnable.
+
+13.39 Chapter 13 Final Decision
+
+Testing is a release gate, not a cleanup activity.
+
+The project will use fake local endpoints for deterministic integration tests.
+
+Existing Falafel behavior must be protected by regression tests.
+
+mhr_bridge must prove the authentic mhr-cfw model through tests: Google IP, front SNI, Apps Script Host, script rotation, SNI testing, direct mode, and request/response limitations.
+
+cdn_finalizer must prove auth, replay, policy, and full-duplex stream behavior through fake finalizer tests.
+
+TeleBridge must prove SOCKS5-to-relay-to-fake-Telegram-DC behavior and pass soak tests.
+
+GUI must prove safe config, Start/Stop, diagnostics, logs, and support bundle behavior.
+
+The next chapter should define packaging, release artifacts, deployment guides, operational runbooks, versioning, config migration, Windows distribution, server deployment, and final release checklist.

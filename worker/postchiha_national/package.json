@@ -1,0 +1,11 @@
+{
+  "name": "falafel-postchiha-national-worker",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test route_id.test.mjs postchi_inbound.test.mjs national_forward.test.mjs postchi_envelope_surface.test.mjs"
+  }
+}

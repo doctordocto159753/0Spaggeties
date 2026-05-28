@@ -1,0 +1,17 @@
+services:
+  telebridge-relay:
+    build:
+      context: ../../
+      dockerfile: deploy/telebridge/Dockerfile
+    image: telebridge-node:latest
+    container_name: telebridge-relay
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      TELEBRIDGE_AUTH_KEY: ${TELEBRIDGE_AUTH_KEY:?set_me}
+    volumes:
+      - ./config.relay.example.yaml:/app/config.yaml:ro
+    read_only: true
+    tmpfs:
+      - /tmp

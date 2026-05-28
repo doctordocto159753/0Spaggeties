@@ -1,0 +1,32 @@
+telebridge:
+  role: client
+  instance_id: client-001
+  session:
+    max_concurrent: 512
+    open_timeout: 8s
+    idle_timeout: 5m
+    drain_timeout: 10s
+    max_lifetime: 30m
+  carrier:
+    preferred: h2_post
+    fallback: [websocket]
+    h2:
+      endpoints:
+        - name: relay-primary
+          url: "https://edge.example.com/telebridge/stream"
+          sni: "edge.example.com"
+          host_header: "edge.example.com"
+          weight: 100
+          carrier: "h2_post"
+  auth:
+    key_id: k1
+    key_env: TELEBRIDGE_AUTH_KEY
+    token_ttl: 30s
+    replay_window: 2m
+  policy:
+    target_mode: telegram
+    allow_ports: [80, 443, 5222]
+    deny_private_ranges: true
+    deny_loopback: true
+    deny_link_local: true
+    deny_multicast: true

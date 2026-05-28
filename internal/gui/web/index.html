@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>0Spaggeties GUI</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script>window.UI_TOKEN = "__UI_TOKEN__";</script>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>0Spaggeties</h1>
+      <p>Local runtime controller. No secrets are required here; use environment variable names.</p>
+    </div>
+    <div class="actions">
+      <button id="startBtn">Start</button>
+      <button id="stopBtn">Stop</button>
+      <button id="restartBtn">Restart</button>
+      <button id="validateBtn">Validate Config</button>
+      <button id="saveBtn">Save Config</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card" id="dashboard">
+      <h2>Dashboard</h2>
+      <div class="grid">
+        <label>Runtime state <output id="state">loading</output></label>
+        <label>Active profile <output id="activeProfile">-</output></label>
+        <label>HTTP CONNECT <output id="httpProxy">-</output></label>
+        <label>SOCKS5 <output id="socksProxy">-</output></label>
+        <label>Privacy Core <output id="privacyCore">-</output></label>
+        <label>Traffic profile <output id="trafficProfile">-</output></label>
+        <label>DNS strategy <output id="dnsStrategy">-</output></label>
+        <label>Active streams <output id="activeStreams">0</output></label>
+        <label>Bytes up/down <output id="bytes">0 / 0</output></label>
+      </div>
+      <p class="error" id="lastError"></p>
+      <p class="notice" id="saveStatus"></p>
+    </section>
+
+    <section class="card">
+      <h2>Profile Selection</h2>
+      <div id="profiles" class="profiles"></div>
+    </section>
+
+    <section class="card">
+      <h2>Base Listener Config</h2>
+      <div class="grid">
+        <label><input type="checkbox" id="httpEnabled"> HTTP CONNECT enabled</label>
+        <label>HTTP host <input id="httpHost"></label>
+        <label>HTTP port <input id="httpPort" type="number"></label>
+        <label><input type="checkbox" id="socksEnabled"> SOCKS5 enabled</label>
+        <label>SOCKS5 host <input id="socksHost"></label>
+        <label>SOCKS5 port <input id="socksPort" type="number"></label>
+        <label>SOCKS5 auth mode
+          <select id="socksAuth"><option>none</option><option>password</option></select>
+        </label>
+        <label>SOCKS5 username env <input id="socksUserEnv"></label>
+        <label>SOCKS5 password env <input id="socksPassEnv"></label>
+        <label><input type="checkbox" id="publicBindAllowed"> public bind allowed</label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Profile Config Forms</h2>
+      <div id="profileForm"></div>
+    </section>
+
+    <section class="card">
+      <h2>Threat Warnings</h2>
+      <div id="validation"></div>
+      <div id="warnings"></div>
+    </section>
+
+    <section class="card">
+      <h2>Logs / Events</h2>
+      <div class="actions">
+        <button id="refreshLogsBtn">Refresh Logs</button>
+        <label><input type="checkbox" id="autoLogs" checked> auto-refresh</label>
+        <label>Level filter <select id="levelFilter"><option value="">all</option><option>debug</option><option>info</option><option>warn</option><option>error</option></select></label>
+        <button id="copyLogsBtn">Copy visible logs</button>
+        <button id="clearLogsBtn">Clear view only</button>
+      </div>
+      <pre id="logs"></pre>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

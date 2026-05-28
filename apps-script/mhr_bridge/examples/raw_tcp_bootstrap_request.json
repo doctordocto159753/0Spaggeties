@@ -1,0 +1,7 @@
+{
+  "auth_key": "set-via-script-properties",
+  "mode": "raw_tcp_bootstrap",
+  "target_host": "example.com",
+  "target_port": 443,
+  "preferred_carrier": "telebridge"
+}

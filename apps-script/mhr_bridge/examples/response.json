@@ -1,0 +1,4 @@
+{
+  "ticket": "base64url-json-payload.base64url-hmac-sha256",
+  "expires_in": 30
+}

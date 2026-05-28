@@ -1,0 +1,6 @@
+{
+  "auth_key": "example-auth-key-from-script-properties",
+  "target_host": "example.com",
+  "target_port": 443,
+  "mode": "bootstrap_worker"
+}

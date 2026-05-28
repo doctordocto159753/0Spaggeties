@@ -1,0 +1,22 @@
+services:
+  cdn-finalizer:
+    build:
+      context: ../../
+      dockerfile: server/cdn_finalizer/Dockerfile
+    image: falafel-cdn-finalizer:latest
+    container_name: falafel-cdn-finalizer
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      FALAFEL_CDN_FINALIZER_SECRET: ${FALAFEL_CDN_FINALIZER_SECRET:?set_me}
+    volumes:
+      - ./config.example.yaml:/app/config.yaml:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3

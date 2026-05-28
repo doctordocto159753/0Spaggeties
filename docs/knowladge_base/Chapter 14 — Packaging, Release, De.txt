@@ -1,0 +1,1663 @@
+Chapter 14 — Packaging, Release, Deployment Guide, and Operations Runbook
+14.1 Purpose of This Chapter
+
+This chapter defines how the unified Falafel-based product is packaged, released, deployed, documented, upgraded, and operated.
+
+The previous chapters designed the runtime, profiles, gateway, GUI, auth, observability, and tests. Chapter 14 turns that engineering work into deliverable artifacts.
+
+The goal is to make releases reproducible, test-gated, user-installable, and operationally maintainable.
+
+A release is not just a binary. A release must include:
+
+Client binaries.
+GUI binary.
+CLI binary.
+Server/relay/finalizer binaries.
+Worker artifacts.
+Apps Script artifacts.
+Example configs.
+Run scripts.
+Deployment guides.
+Operational runbooks.
+Checksums.
+Version metadata.
+Migration notes.
+Test reports.
+Known limitations.
+Rollback instructions.
+
+mhr-cfw’s release model is an important reference: its archive contains a CLI executable, a desktop UI executable, and platform launchers such as run.bat, while config and CA material live in the user data directory rather than inside the executable directory.
+
+14.2 Core Decision
+
+The project will ship as a multi-artifact release, not as a single executable.
+
+The final release must support:
+
+Windows GUI use.
+
+Windows CLI/headless use.
+
+Server-side finalizer deployment.
+
+TeleBridge relay deployment.
+
+Worker deployment.
+
+Apps Script deployment.
+
+Developer/test operation.
+
+The client release and server release should be versioned together but packaged separately.
+
+Recommended release families:
+
+falafel-client-windows-amd64.zip
+falafel-client-windows-amd64-installer.exe
+
+falafel-cli-linux-amd64.tar.gz
+falafel-cli-linux-arm64.tar.gz
+falafel-cli-darwin-amd64.tar.gz
+falafel-cli-darwin-arm64.tar.gz
+
+falafel-server-linux-amd64.tar.gz
+falafel-server-linux-arm64.tar.gz
+
+falafel-workers.zip
+falafel-apps-script.zip
+falafel-docs.zip
+
+The Windows GUI is the main user-facing artifact. CLI and server artifacts remain first-class for developers and operators.
+
+14.3 Release Channels
+
+Use three release channels:
+
+dev
+rc
+stable
+dev
+
+Built frequently.
+
+May contain incomplete profiles.
+
+Used by developers.
+
+Not recommended for users.
+
+Can include extra debug symbols and test commands.
+
+rc
+
+Release candidate.
+
+Must pass all unit, integration, security, GUI, and packaging smoke tests.
+
+Must include migration notes.
+
+Used for final testing.
+
+stable
+
+User-facing release.
+
+Must pass release gate.
+
+Must include signed checksums.
+
+Must include documented known limitations.
+
+Must include rollback instructions.
+
+No experimental profile should be enabled by default in stable.
+
+14.4 Versioning Scheme
+
+Use semantic versioning with build metadata.
+
+MAJOR.MINOR.PATCH
+
+Example:
+
+1.2.0
+1.2.1
+1.3.0-rc.1
+1.3.0-dev.20260523
+
+Meaning:
+
+MAJOR changes config compatibility or protocol compatibility.
+
+MINOR adds profile capability or backward-compatible features.
+
+PATCH fixes bugs without changing config or wire protocol.
+
+Protocol versions must be separate from application versions.
+
+Example:
+
+app version: 1.3.0
+config version: 1
+mhr wire: mhr_fused_v1
+cdn finalizer wire: cdn_finalizer_v1
+telebridge wire: telebridge_h2_v1
+postchiha envelope: existing version
+
+Do not silently change a wire protocol under the same wire version.
+
+14.5 Build Matrix
+
+Client build matrix:
+
+windows/amd64
+linux/amd64
+linux/arm64
+darwin/amd64
+darwin/arm64
+
+Server build matrix:
+
+linux/amd64
+linux/arm64
+
+Optional later:
+
+linux/musl-amd64
+linux/musl-arm64
+
+mhr-cfw’s guide explicitly ships Linux, macOS, Windows, and Android artifacts, and also distinguishes CLI and UI binaries. Falafel does not need Android in the first release, but it should preserve the principle that GUI and CLI are separately usable.
+
+14.6 Repository Release Layout
+
+Recommended release output:
+
+dist/
+  checksums.txt
+  checksums.txt.sig
+
+  windows/
+    falafel-client-windows-amd64.zip
+    falafel-client-windows-amd64-installer.exe
+
+  linux/
+    falafel-cli-linux-amd64.tar.gz
+    falafel-cli-linux-arm64.tar.gz
+    falafel-server-linux-amd64.tar.gz
+    falafel-server-linux-arm64.tar.gz
+
+  darwin/
+    falafel-cli-darwin-amd64.tar.gz
+    falafel-cli-darwin-arm64.tar.gz
+
+  server/
+    cdn-finalizer-linux-amd64.tar.gz
+    telebridge-node-linux-amd64.tar.gz
+
+  workers/
+    cloudflare-workers.zip
+
+  apps-script/
+    Code.gs
+    Code.cfw.gs
+    CodeFull.gs
+
+  docs/
+    deployment-guide.pdf
+    runbook.pdf
+
+Do not mix client GUI artifacts with server finalizer artifacts in one undocumented archive.
+
+14.7 Windows Client Package
+
+Windows ZIP contents:
+
+falafel-gui.exe
+falafel-cli.exe
+run.bat
+config.example.yaml
+profiles/
+  mhr_bridge.example.yaml
+  cdn_finalizer.example.yaml
+  reality_server.example.yaml
+  postchiha.example.yaml
+docs/
+  QUICKSTART.md
+  CONFIGURATION.md
+  TROUBLESHOOTING.md
+  SECURITY.md
+LICENSE
+checksums.txt
+
+run.bat behavior:
+
+1. Check config directory.
+2. Create %APPDATA%\Falafel if missing.
+3. Copy config.example.yaml only if no config exists.
+4. Start falafel-gui.exe.
+5. Do not overwrite existing config.
+6. Do not install CA silently.
+
+mhr-cfw’s archive includes run.bat as a launcher and makes CA installation an explicit action requiring elevated permissions; Falafel should keep that UX pattern and must not silently install certificates.
+
+14.8 Windows Installer
+
+Installer is optional for MVP but recommended for stable release.
+
+Installer responsibilities:
+
+Create Start Menu shortcut.
+
+Install binaries under:
+
+%LOCALAPPDATA%\Programs\Falafel\
+
+Create config/data directory:
+
+%APPDATA%\Falafel\
+
+Do not overwrite existing config.
+
+Do not install CA silently.
+
+Do not start runtime automatically after install unless user requests it.
+
+Add uninstaller.
+
+Uninstaller should ask whether to remove user data.
+
+Uninstaller must not remove CA without explicit user confirmation.
+
+14.9 Windows Data Directory
+
+Default:
+
+%APPDATA%\Falafel\
+
+Contents:
+
+config.yaml
+logs\
+support\
+state\
+ca\
+cache\
+
+Rules:
+
+config.yaml stores profile config.
+
+logs\ stores logs.
+
+support\ stores support bundles.
+
+state\ stores non-secret runtime state.
+
+ca\ stores local CA material if MITM mode is explicitly enabled.
+
+cache\ stores derived non-sensitive cache data.
+
+CA private key must never be included in support bundles.
+
+mhr-cfw stores config and CA under a per-user app-data directory and keeps ca.crt and ca.key local; Falafel should use its own directory but preserve that local-key principle.
+
+14.10 CLI Package
+
+CLI package contents:
+
+falafel-cli
+config.example.yaml
+docs/
+  CLI.md
+  CONFIGURATION.md
+  DIAGNOSTICS.md
+LICENSE
+
+Required CLI commands:
+
+falafel-cli serve --config config.yaml
+falafel-cli validate --config config.yaml
+falafel-cli status
+falafel-cli diag list
+falafel-cli diag run <name>
+falafel-cli support-bundle
+falafel-cli version
+
+mhr-cfw’s CLI reference shows that everything the UI does should also be possible from the CLI: run proxy, test a full request, scan IPs, test SNI, install/remove cert, and show help. Falafel should preserve that operational parity.
+
+14.11 Server Package
+
+Server package contents:
+
+cdn-finalizer
+telebridge-node
+config/
+  cdn-finalizer.example.yaml
+  telebridge-relay.example.yaml
+  telebridge-client.example.yaml
+systemd/
+  falafel-cdn-finalizer.service
+  telebridge-node.service
+docker/
+  Dockerfile.cdn-finalizer
+  Dockerfile.telebridge
+  docker-compose.cdn-finalizer.yml
+  docker-compose.telebridge.yml
+docs/
+  SERVER_DEPLOYMENT.md
+  RUNBOOK.md
+LICENSE
+
+Server binaries:
+
+cdn-finalizer
+telebridge-node
+
+Do not bundle GUI into server release.
+
+Do not require root.
+
+Do not put secrets on command line.
+
+14.12 TeleBridge Package Requirements
+
+TeleBridge must ship as a separate executable:
+
+telebridge-node
+
+Required roles:
+
+--role=client
+--role=relay
+--role=hybrid
+
+The TeleBridge design explicitly defines client-node, relay-node, and hybrid-node roles, and recommends a single binary with role selection for deployment and testing.
+
+Example:
+
+telebridge-node --role=relay --config=/etc/telebridge/relay.yaml
+telebridge-node --role=client --config=/etc/telebridge/client.yaml
+telebridge-node --role=hybrid --config=./dev.yaml
+
+hybrid must be documented as development-only.
+
+14.13 cdn_finalizer Server Package
+
+cdn-finalizer package must include:
+
+cdn-finalizer
+config.example.yaml
+systemd service
+Dockerfile
+docker-compose.yml
+README.md
+RUNBOOK.md
+
+Required runtime flags:
+
+--config
+--version
+--check-config
+--dump-effective-config
+
+Server must support:
+
+Health endpoint.
+
+Metrics endpoint.
+
+Stream endpoint.
+
+Auth config.
+
+Replay config.
+
+Policy config.
+
+Resource limits.
+
+Graceful shutdown.
+
+14.14 Worker Artifacts
+
+Worker package contents:
+
+workers/
+  mhr_bridge/
+    worker.js
+    wrangler.toml.example
+    README.md
+  postchiha/
+    postchiha_edge_worker.js
+    postchiha_national_worker.js
+    README.md
+  optional/
+    thin_forwarder_worker.js
+
+Rules:
+
+Workers should be thin.
+
+Workers must not hold heavy session state unless intentionally using Durable Objects or another stateful backend.
+
+Workers must not contain hardcoded production secrets.
+
+Worker README must specify where to set secrets.
+
+The TeleBridge design also states that edge Workers should behave like lightweight postmen and should not perform heavy crypto, compression, large buffering, or session coordination.
+
+14.15 Apps Script Artifacts
+
+Apps Script package contents:
+
+apps-script/
+  mhr_bridge/
+    Code.gs
+    Code.cfw.gs
+    CodeFull.gs
+    README.md
+  examples/
+    appsscript.json
+
+The guide must include:
+
+How to create Apps Script project.
+
+How to paste Code.gs.
+
+How to deploy as Web App.
+
+How to copy Deployment ID.
+
+How to set auth key.
+
+How to test with falafel-cli diag run mhr.test-gas.
+
+How to rotate multiple deployment IDs.
+
+How to handle quota/cooldown.
+
+mhr-cfw’s guide explicitly treats Apps Script deployment ID and auth key as core config values, and notes that script_id may be a list/array for rotation.
+
+14.16 Config Examples
+
+Every release must include safe example configs.
+
+Required examples:
+
+config.example.yaml
+profiles/mhr_bridge.legacy_gas_json.yaml
+profiles/mhr_bridge.bootstrap_worker.yaml
+profiles/mhr_bridge.direct_worker.yaml
+profiles/mhr_bridge.direct_google.yaml
+profiles/cdn_finalizer.yaml
+profiles/reality_server.yaml
+profiles/postchiha.yaml
+profiles/telebridge.client.yaml
+profiles/telebridge.relay.yaml
+
+Rules:
+
+No real secrets.
+
+No real deployment IDs.
+
+No private IPs that look production-like.
+
+All secrets referenced as environment variable names.
+
+Risky settings commented out.
+
+MITM disabled by default.
+
+Public bind disabled by default.
+
+Insecure TLS disabled by default.
+
+14.17 Documentation Set
+
+Required documentation:
+
+README.md
+QUICKSTART.md
+CONFIGURATION.md
+PROFILES.md
+MHR_BRIDGE.md
+CDN_FINALIZER.md
+TELEBRIDGE.md
+POSTCHIHA.md
+REALITY.md
+GUI_GUIDE.md
+CLI_GUIDE.md
+DEPLOYMENT.md
+RUNBOOK.md
+SECURITY.md
+TROUBLESHOOTING.md
+MIGRATION.md
+RELEASE_NOTES.md
+
+Do not bury operational instructions only inside source comments.
+
+Every profile must have its own page.
+
+Every server component must have deployment and runbook sections.
+
+14.18 Quickstart Structure
+
+Quickstart must be short and safe.
+
+Recommended sections:
+
+1. Download release.
+2. Extract archive.
+3. Run falafel-gui.exe.
+4. Choose profile.
+5. Fill required config.
+6. Run diagnostic.
+7. Start runtime.
+8. Configure browser or app proxy.
+9. Stop runtime.
+
+For mhr_bridge quickstart:
+
+1. Create Apps Script deployment.
+2. Copy Deployment ID.
+3. Set auth key env var.
+4. Enter google_ip and front_domain.
+5. Run Test Apps Script.
+6. Run Test SNI.
+7. Start.
+
+For cdn_finalizer quickstart:
+
+1. Deploy finalizer.
+2. Set finalizer secret env.
+3. Configure client endpoint.
+4. Run health/auth/stream diagnostics.
+5. Start.
+
+For TeleBridge quickstart:
+
+1. Deploy relay.
+2. Configure client relay endpoint.
+3. Set shared auth env.
+4. Run fake Telegram DC diagnostic.
+5. Configure app SOCKS5.
+14.19 Deployment Guides
+
+Deployment guides must be profile-specific.
+
+mhr_bridge Deployment Guide
+
+Must include:
+
+Apps Script deployment.
+
+Worker deployment.
+
+Auth key setup.
+
+Deployment ID rotation.
+
+Google IP/SNI test.
+
+Worker test.
+
+Legacy mode limitations.
+
+Direct mode behavior.
+
+Raw TCP limitation and TeleBridge/upstream stream option.
+
+This preserves the mhr-cfw operational strategy: local HTTP/SOCKS entry, Google IP, front SNI, Apps Script Host, script ID, auth key, SNI testing, and direct Google mode.
+
+cdn_finalizer Deployment Guide
+
+Must include:
+
+VPS setup.
+
+Binary install.
+
+Config file.
+
+Systemd service.
+
+Docker option.
+
+CDN domain setup.
+
+TLS/SNI/HTTP authority mapping.
+
+Secret setup.
+
+Health test.
+
+Stream test.
+
+Policy test.
+
+Rollback.
+
+TeleBridge Deployment Guide
+
+Must include:
+
+Relay deployment.
+
+Client deployment.
+
+Hybrid development mode.
+
+Carrier selection.
+
+Auth key setup.
+
+Replay config.
+
+Policy config.
+
+Fake Telegram DC test.
+
+Soak test.
+
+The TeleBridge architecture states that the module should support standalone production deployment through systemd or containers, while also being usable as an internal Go package.
+
+Reality Deployment Guide
+
+Must include:
+
+Xray/Reality server config.
+
+Client config.
+
+Secret env vars.
+
+Share package generation.
+
+Validation test.
+
+Postchiha Deployment Guide
+
+Must include:
+
+Worker deployment.
+
+Edge deployment.
+
+Finalizer deployment.
+
+Outer/inner secret setup.
+
+Envelope test.
+
+Replay test.
+
+Worker pool test.
+
+14.20 Operational Runbook
+
+Every remote component needs a runbook.
+
+Runbook sections:
+
+Start service
+Stop service
+Restart service
+Check health
+View logs
+View metrics
+Rotate key
+Apply config change
+Drain sessions
+Handle auth failures
+Handle replay failures
+Handle policy denials
+Handle endpoint outage
+Recover from bad release
+Rollback
+
+Runbook must be operational, not conceptual.
+
+Bad runbook:
+
+Check the server.
+
+Good runbook:
+
+systemctl status falafel-cdn-finalizer
+journalctl -u falafel-cdn-finalizer -n 200 --no-pager
+curl -fsS http://127.0.0.1:8080/health
+14.21 Systemd Units
+
+cdn_finalizer unit:
+
+[Unit]
+Description=Falafel CDN Finalizer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=falafel
+Group=falafel
+EnvironmentFile=/etc/falafel/cdn-finalizer.env
+ExecStart=/usr/local/bin/cdn-finalizer --config /etc/falafel/cdn-finalizer.yaml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/lib/falafel /var/log/falafel
+
+[Install]
+WantedBy=multi-user.target
+
+telebridge unit:
+
+[Unit]
+Description=TeleBridge Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=telebridge
+Group=telebridge
+EnvironmentFile=/etc/telebridge/telebridge.env
+ExecStart=/usr/local/bin/telebridge-node --role=relay --config /etc/telebridge/relay.yaml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/lib/telebridge /var/log/telebridge
+
+[Install]
+WantedBy=multi-user.target
+
+No secrets should appear in ExecStart.
+
+14.22 Docker Packaging
+
+Docker images:
+
+ghcr.io/<org>/falafel-cdn-finalizer:<version>
+ghcr.io/<org>/telebridge-node:<version>
+
+Image requirements:
+
+Non-root user.
+
+Minimal base image.
+
+Healthcheck.
+
+Config mounted read-only.
+
+Secret via environment or secret mount.
+
+No privileged mode.
+
+No host networking by default.
+
+Multi-arch if possible:
+
+linux/amd64
+linux/arm64
+
+Example:
+
+services:
+  cdn-finalizer:
+    image: ghcr.io/example/falafel-cdn-finalizer:1.0.0
+    restart: unless-stopped
+    user: "10001:10001"
+    environment:
+      FALAFEL_CDN_FINALIZER_SECRET: "${FALAFEL_CDN_FINALIZER_SECRET}"
+    volumes:
+      - ./cdn-finalizer.yaml:/etc/falafel/cdn-finalizer.yaml:ro
+    command: ["--config", "/etc/falafel/cdn-finalizer.yaml"]
+    ports:
+      - "127.0.0.1:8080:8080"
+14.23 Config Migration
+
+Config migration is mandatory.
+
+Rules:
+
+Every config has version.
+
+Migration is explicit.
+
+Migration never invents secrets.
+
+Migration never converts raw secrets into env vars silently.
+
+Migration writes backup before modifying.
+
+Migration can be run dry.
+
+CLI:
+
+falafel-cli config migrate --from config.yaml --to config.v2.yaml --dry-run
+falafel-cli config migrate --from config.yaml --to config.v2.yaml
+
+GUI:
+
+Config version is old.
+Review migration.
+Save migrated copy.
+
+Migration output:
+
+config.yaml.bak-20260523-151000
+
+Unsafe fields require manual action.
+
+14.24 Backward Compatibility Policy
+
+Stable releases must define compatibility:
+
+Config compatibility
+Wire compatibility
+Worker compatibility
+Finalizer compatibility
+TeleBridge compatibility
+Postchiha envelope compatibility
+Reality share-package compatibility
+
+Rules:
+
+Patch releases must not break config.
+
+Minor releases may add fields with defaults.
+
+Major releases may break config with migration path.
+
+Wire protocol changes require new wire version.
+
+Server components should reject unsupported wire versions with clear errors.
+
+Do not silently accept unknown critical fields.
+
+14.25 Upgrade Procedure
+
+Client upgrade:
+
+1. Stop runtime.
+2. Backup config.
+3. Install new binaries.
+4. Run config validation.
+5. Run migration if required.
+6. Run diagnostics.
+7. Start runtime.
+8. Check logs/status.
+
+Server upgrade:
+
+1. Upload new binary/image.
+2. Validate config.
+3. Drain sessions if supported.
+4. Restart service.
+5. Check health.
+6. Check metrics.
+7. Run stream diagnostic.
+8. Keep old binary for rollback.
+
+Worker upgrade:
+
+1. Deploy new Worker to staging route.
+2. Run health and stream tests.
+3. Switch route or endpoint weight.
+4. Observe errors.
+5. Roll back if needed.
+
+Apps Script upgrade:
+
+1. Create new deployment.
+2. Add new deployment ID to client script_ids.
+3. Run test-gas.
+4. Shift traffic through script rotation.
+5. Remove old deployment after confidence period.
+14.26 Rollback Procedure
+
+Rollback must be documented for each artifact.
+
+Client rollback:
+
+1. Stop runtime.
+2. Restore previous binary.
+3. Restore previous config backup if migrated.
+4. Start.
+5. Run diagnostic.
+
+Server rollback:
+
+1. Restart old binary or image.
+2. Restore old config if required.
+3. Check health.
+4. Run stream test.
+
+Worker rollback:
+
+1. Revert Worker deployment.
+2. Restore previous secret/env if changed.
+3. Run worker diagnostic.
+
+Apps Script rollback:
+
+1. Select previous deployment ID.
+2. Update script_ids.
+3. Run test-gas.
+
+Config migration must always leave a backup to make rollback possible.
+
+14.27 Secret Management
+
+Secrets must be supplied through:
+
+Environment variables
+OS credential storage
+Secret files with restricted permissions
+Container secrets
+Systemd EnvironmentFile
+
+Forbidden:
+
+Raw secret in YAML.
+
+Secret in command-line args.
+
+Secret in logs.
+
+Secret in support bundle.
+
+Secret in GUI frontend state.
+
+Secret committed to repository.
+
+Server secret files:
+
+/etc/falafel/cdn-finalizer.env
+/etc/telebridge/telebridge.env
+
+Permissions:
+
+chmod 600 /etc/falafel/cdn-finalizer.env
+chown root:falafel /etc/falafel/cdn-finalizer.env
+14.28 Certificate Operations
+
+Certificate operations are relevant only to MITM-enabled legacy modes.
+
+Rules:
+
+CA generation is explicit.
+
+CA installation is explicit.
+
+CA removal is explicit.
+
+CA private key remains local.
+
+CA private key is excluded from support bundle.
+
+Uninstaller asks before deleting CA.
+
+The mhr guide includes --install-cert and --remove-cert commands and documents manual CA removal paths; Falafel should preserve explicit install/remove operations rather than hiding certificate changes.
+
+14.29 Checksums and Signing
+
+Every release must include:
+
+checksums.txt
+checksums.txt.sig
+
+Checksum:
+
+SHA256
+
+Example:
+
+sha256sum dist/**/*.zip dist/**/*.tar.gz > checksums.txt
+
+Optional but recommended:
+
+Code-sign Windows installer.
+
+Sign release manifest.
+
+Sign Docker images.
+
+Generate SBOM.
+
+Users should be able to verify artifact integrity without building from source.
+
+14.30 SBOM and Dependency Report
+
+Stable releases should include:
+
+sbom.spdx.json
+dependency-report.txt
+licenses/
+
+Include:
+
+Go modules.
+
+Frontend dependencies.
+
+Bundled server artifacts.
+
+Worker dependencies if any.
+
+Known CVEs if available from CI scanner.
+
+This is not a substitute for security review, but it improves release hygiene.
+
+14.31 Build Reproducibility
+
+Build must embed:
+
+version
+commit hash
+build time
+go version
+target OS/arch
+dirty flag
+
+CLI:
+
+falafel-cli version
+cdn-finalizer --version
+telebridge-node --version
+
+Example output:
+
+Falafel 1.0.0
+commit: abc1234
+go: go1.26.0
+os/arch: windows/amd64
+build: 2026-05-23T15:00:00Z
+dirty: false
+
+Release builds must come from clean git state.
+
+14.32 Release Manifest
+
+Create:
+
+{
+  "version": "1.0.0",
+  "commit": "abc1234",
+  "date": "2026-05-23T15:00:00Z",
+  "config_version": 1,
+  "wire_versions": {
+    "mhr_bridge": "mhr_fused_v1",
+    "cdn_finalizer": "cdn_finalizer_v1",
+    "telebridge": "telebridge_h2_v1"
+  },
+  "artifacts": []
+}
+
+Manifest should include:
+
+Artifact name.
+
+OS.
+
+Arch.
+
+SHA256.
+
+Size.
+
+Required config version.
+
+Compatible server version.
+
+14.33 Release Notes
+
+Every release must include release notes.
+
+Required sections:
+
+Summary
+New features
+Changed behavior
+Fixed bugs
+Security notes
+Migration notes
+Known limitations
+Compatibility
+Upgrade instructions
+Rollback instructions
+Test summary
+
+Do not hide breaking changes.
+
+If mhr_bridge changes Apps Script payload compatibility, say so.
+
+If telebridge changes route token format, say so.
+
+If cdn_finalizer changes policy defaults, say so.
+
+14.34 Known Limitations Page
+
+Known limitations must be honest.
+
+Examples:
+
+legacy_gas_json is request/response and not raw TCP
+Apps Script quota applies to legacy mode
+Worker mode requires external deployment
+TeleBridge relay is required for opaque stream path
+MITM mode requires explicit local CA installation
+SOCKS5 UDP ASSOCIATE is not supported in MVP
+QUIC is not supported in MVP
+GUI does not auto-configure system proxy in MVP
+
+mhr-cfw’s guide is explicit about limitations such as Apps Script’s request/response nature, WebSocket limitation, and the need for another path for raw TCP/Telegram-like flows. Falafel release notes must keep that level of honesty.
+
+14.35 Operational Diagnostics in Release
+
+Release must include diagnostic commands.
+
+Client diagnostics:
+
+falafel-cli diag run runtime.check-config
+falafel-cli diag run gateway.test-http-connect
+falafel-cli diag run gateway.test-socks5
+falafel-cli diag run mhr.test-gas
+falafel-cli diag run mhr.test-sni
+falafel-cli diag run cdn.test-health
+falafel-cli diag run telebridge.test-relay-health
+
+Server diagnostics:
+
+cdn-finalizer --check-config --config /etc/falafel/cdn-finalizer.yaml
+telebridge-node --check-config --role=relay --config /etc/telebridge/relay.yaml
+
+mhr-cfw exposes test, scan-ips, and test-sni as CLI-level diagnostics. Falafel should preserve that pattern and expand it across all profiles.
+
+14.36 Packaging Tests
+
+Packaging tests:
+
+Windows ZIP contains required files.
+Windows GUI starts.
+Windows CLI prints version.
+run.bat does not overwrite config.
+Default config path created.
+Linux server binary prints version.
+Docker image starts with --version.
+Systemd unit syntax valid.
+Example configs validate.
+Support bundle excludes secrets.
+Checksums match.
+
+Installer tests:
+
+Install succeeds.
+Shortcut created.
+Config directory created.
+Uninstall succeeds.
+User config preserved by default.
+CA not removed without prompt.
+
+No release if packaging tests fail.
+
+14.37 Deployment Smoke Tests
+
+mhr_bridge smoke:
+
+Load example config.
+Run test-gas against fake GAS.
+Run test-sni against fake SNI server.
+Start runtime with fake GAS.
+Open HTTP CONNECT test.
+Stop runtime.
+
+cdn_finalizer smoke:
+
+Start fake finalizer.
+Run client health/auth/stream diagnostics.
+Open stream.
+Stop.
+
+TeleBridge smoke:
+
+Start telebridge-node --role=relay with fake target.
+Start client.
+Run fake Telegram DC diagnostic.
+Stop relay.
+Verify cleanup.
+
+Reality smoke:
+
+Validate config.
+Run noxray engine test.
+Generate share package.
+
+Postchiha smoke:
+
+Start fake worker.
+Run envelope test.
+Open fake stream.
+14.38 Release Gate
+
+Stable release requires:
+
+Unit tests pass.
+Integration tests pass.
+Security tests pass.
+GUI backend tests pass.
+Packaging tests pass.
+Smoke tests pass.
+Race tests pass.
+At least one soak profile passes.
+Support bundle redaction passes.
+Example configs validate.
+Release manifest generated.
+Checksums generated.
+Release notes written.
+Rollback instructions written.
+
+Additional stream release gate:
+
+cdn_finalizer fake finalizer path passes.
+TeleBridge fake Telegram DC path passes.
+Replay/security tests pass.
+Open-proxy tests pass.
+
+Additional mhr release gate:
+
+mhr authenticity tests pass.
+Google IP/front SNI/GAS Host separation preserved.
+Script rotation tests pass.
+legacy GAS request/response limitation enforced.
+SNI diagnostics pass with fake endpoints.
+14.39 Release Checklist
+
+Pre-build:
+
+Version set.
+Changelog updated.
+Config version confirmed.
+Wire versions confirmed.
+Migration scripts tested.
+Dependencies reviewed.
+
+Build:
+
+Clean checkout.
+Run tests.
+Run race tests.
+Run packaging build.
+Generate checksums.
+Generate SBOM.
+Generate manifest.
+
+Post-build:
+
+Install Windows package.
+Run GUI smoke.
+Run CLI smoke.
+Run server smoke.
+Validate example configs.
+Export support bundle.
+Verify checksums.
+
+Publish:
+
+Upload artifacts.
+Upload checksums.
+Upload release notes.
+Upload docs.
+Mark channel: dev/rc/stable.
+
+Post-publish:
+
+Download release fresh.
+Verify checksum.
+Run quickstart.
+Record result.
+14.40 Operations Runbook Index
+
+The release should include a runbook index:
+
+RUNBOOK.md
+
+1. Client startup failure
+2. Port already in use
+3. Config validation failure
+4. Missing secret env
+5. mhr Apps Script auth failure
+6. mhr all scripts in cooldown
+7. mhr SNI failure
+8. Worker endpoint degraded
+9. cdn_finalizer auth failure
+10. cdn_finalizer policy denied
+11. TeleBridge relay unavailable
+12. TeleBridge replay rejection
+13. Reality Xray start failure
+14. Postchiha worker failure
+15. High memory usage
+16. Goroutine leak suspicion
+17. Support bundle export
+18. Rollback
+
+Every entry must include symptoms, likely cause, diagnostic command, and corrective action.
+
+14.41 Incident Response
+
+For severe production issues:
+
+1. Stop affected runtime or server.
+2. Export support bundle.
+3. Preserve logs.
+4. Identify profile and error class.
+5. Run targeted diagnostics.
+6. Roll back if user-impacting.
+7. Create regression test.
+8. Document root cause.
+
+Bug closure requires:
+
+Root cause.
+Fix.
+Regression test.
+Release note if user-visible.
+14.42 Deprecation Policy
+
+Deprecations must be explicit.
+
+Rules:
+
+Warn for at least one minor release before removal unless security-critical.
+
+Document replacement.
+
+Provide migration path.
+
+Reject unsafe deprecated configs clearly.
+
+Example:
+
+profile "google_fronting" is deprecated; use "mhr_bridge".
+
+Do not silently reinterpret old profile names.
+
+14.43 Profile Stability Labels
+
+Profiles should have release stability labels:
+
+experimental
+beta
+operational
+stable
+deprecated
+
+Initial likely labels:
+
+postchiha: operational
+reality_server: operational
+mhr_bridge: beta → operational after tests
+cdn_finalizer: beta
+telebridge: beta
+
+GUI should show these labels.
+
+Stable release may include beta profiles, but they must be clearly marked.
+
+14.44 Documentation for Developers
+
+Developer docs:
+
+ARCHITECTURE.md
+DEVELOPMENT.md
+TESTING.md
+RELEASE.md
+PROFILE_API.md
+TRANSPORT_API.md
+SECURITY_MODEL.md
+
+Developer onboarding must explain:
+
+Falafel preservation rule.
+
+Profile runtime contract.
+
+StreamDialer contract.
+
+Gateway neutrality.
+
+Auth/policy boundaries.
+
+Testing requirements.
+
+Release gate.
+
+14.45 Documentation for Operators
+
+Operator docs:
+
+OPERATIONS.md
+SERVER_DEPLOYMENT.md
+TELEBRIDGE_RUNBOOK.md
+CDN_FINALIZER_RUNBOOK.md
+MHR_DEPLOYMENT.md
+POSTCHIHA_DEPLOYMENT.md
+REALITY_DEPLOYMENT.md
+
+Operators need commands, not theory.
+
+Every command example must avoid raw secrets in shell history where possible.
+
+14.46 Documentation for Users
+
+User docs:
+
+GUI_QUICKSTART.md
+PROFILE_SELECTION.md
+TROUBLESHOOTING.md
+FAQ.md
+
+User docs must explain:
+
+Which profile to choose.
+
+Where config is stored.
+
+How to start/stop.
+
+How to set browser proxy.
+
+How to set SOCKS5 proxy.
+
+How to run diagnostics.
+
+How to export support bundle.
+
+What not to share.
+
+14.47 Final MVP Release Scope
+
+MVP stable should include:
+
+Windows GUI.
+Windows CLI.
+HTTP CONNECT gateway.
+SOCKS5 gateway.
+Postchiha wrapped profile.
+Reality wrapped profile.
+mhr_bridge basic modes with fake-tested release path.
+cdn_finalizer fake-tested stream profile.
+TeleBridge fake Telegram DC tested module.
+Observability.
+Diagnostics.
+Support bundle.
+Example configs.
+Docs.
+
+MVP may mark some profiles beta.
+
+MVP must not claim unsupported capabilities.
+
+Specifically, do not claim raw Telegram path support unless TeleBridge fake Telegram DC integration and soak tests pass.
+
+14.48 Non-Goals of This Chapter
+
+Do not define new protocol behavior.
+
+Do not change profile internals.
+
+Do not add new transport modes.
+
+Do not skip tests to ship faster.
+
+Do not combine all artifacts into one undocumented archive.
+
+Do not install certificates silently.
+
+Do not store secrets in config examples.
+
+Do not publish release without rollback instructions.
+
+Do not mark beta profiles as stable.
+
+14.49 Developer Tasks
+
+Task 14.1: Create release build scripts.
+
+Acceptance:
+
+Windows, Linux, and server artifacts build reproducibly.
+
+Task 14.2: Create Windows ZIP package.
+
+Acceptance:
+
+Contains GUI, CLI, run.bat, examples, docs, license.
+
+Task 14.3: Create server packages.
+
+Acceptance:
+
+Contains cdn-finalizer, telebridge-node, configs, systemd, Docker, docs.
+
+Task 14.4: Create Worker package.
+
+Acceptance:
+
+Contains Worker scripts, examples, and deployment README.
+
+Task 14.5: Create Apps Script package.
+
+Acceptance:
+
+Contains Code.gs variants and deployment README.
+
+Task 14.6: Create config examples.
+
+Acceptance:
+
+All example configs validate.
+
+Task 14.7: Create migration command.
+
+Acceptance:
+
+Dry-run and backup behavior work.
+
+Task 14.8: Create checksums and manifest generator.
+
+Acceptance:
+
+Every artifact has SHA256 and manifest entry.
+
+Task 14.9: Create support docs.
+
+Acceptance:
+
+Quickstart, deployment, runbook, troubleshooting, security docs exist.
+
+Task 14.10: Create packaging tests.
+
+Acceptance:
+
+Packages are inspected automatically.
+
+Task 14.11: Create release checklist.
+
+Acceptance:
+
+Release cannot be marked stable until checklist is complete.
+
+Task 14.12: Create rollback docs.
+
+Acceptance:
+
+Client, server, Worker, and Apps Script rollback are documented.
+
+14.50 Required Tests
+
+Packaging tests:
+
+Artifact exists.
+Required files exist.
+Binaries execute --version.
+Example configs validate.
+run.bat does not overwrite config.
+Support bundle excludes secrets.
+Checksums match.
+
+Installer tests:
+
+Install.
+Launch.
+Start runtime with fake profile.
+Stop.
+Uninstall.
+User data preserved by default.
+
+Server package tests:
+
+cdn-finalizer --check-config works.
+telebridge-node --check-config works.
+Docker image starts.
+Systemd unit validates.
+Health endpoint works in fake environment.
+
+Docs tests:
+
+All referenced files exist.
+All example commands use current binary names.
+All example config files validate.
+No docs contain placeholder real-looking secrets.
+
+Release gate tests:
+
+Full acceptance matrix passes.
+Security suite passes.
+Redaction suite passes.
+Soak summary attached.
+14.51 Chapter 14 Final Decision
+
+The project will ship as a structured multi-artifact release.
+
+Windows GUI and CLI are first-class client artifacts.
+
+Server-side finalizer and TeleBridge relay are separate deployable artifacts.
+
+Worker and Apps Script code ship as explicit deployment packages.
+
+Every release includes examples, docs, checksums, manifest, release notes, migration notes, and rollback instructions.
+
+mhr-cfw’s practical release model is preserved: CLI, UI, launcher scripts, diagnostics, config in user data, explicit certificate operations, and command-line parity with GUI.
+
+TeleBridge’s production model is preserved: role-based node execution, config-driven deployment, relay/client separation, systemd/container readiness, and no open-proxy behavior.
+
+No release is stable until tests, packaging checks, security checks, and acceptance gates pass.
+
+This completes the roadmap-level architecture document. The next practical step is to convert these chapters into repository files under docs/architecture/, then begin Chapter 2’s audit deliverables and Chapter 3’s runtime refactor implementation.

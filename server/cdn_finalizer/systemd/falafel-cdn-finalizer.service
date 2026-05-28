@@ -1,0 +1,20 @@
+[Unit]
+Description=Falafel CDN Finalizer
+After=network.target
+
+[Service]
+Type=simple
+User=falafel
+Group=falafel
+EnvironmentFile=/etc/falafel/cdn-finalizer.env
+ExecStart=/usr/local/bin/cdn-finalizer -config /etc/falafel/cdn-finalizer.yaml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/falafel
+
+[Install]
+WantedBy=multi-user.target

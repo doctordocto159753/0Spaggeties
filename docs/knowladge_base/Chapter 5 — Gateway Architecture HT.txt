@@ -1,0 +1,1147 @@
+Chapter 5 — Gateway Architecture: HTTP CONNECT and SOCKS5
+5.1 Purpose of This Chapter
+
+This chapter defines the local gateway architecture.
+
+The gateway is the first runtime component that user applications touch. Browsers, Telegram Desktop, Xray clients, system proxy settings, and future GUI test tools will all enter the system through this layer.
+
+The gateway must remain profile-neutral. It must not know whether the active profile is postchiha, reality_server, mhr_bridge, cdn_finalizer, or TeleBridge.
+
+Its only job is:
+
+Accept a local inbound connection.
+Parse the requested target.
+Normalize the target into transport.Target.
+Ask the active profile’s transport.StreamDialer to establish an upstream stream.
+Only after successful upstream establishment, return protocol-level success to the local client.
+Pump bytes bidirectionally using the existing Falafel transport pump.
+Clean up correctly.
+
+This chapter also adds SOCKS5 as a first-class local ingress while preserving the current Falafel HTTP CONNECT gateway.
+
+5.2 Core Decision
+
+The existing Falafel HTTP CONNECT gateway must be preserved.
+
+The new SOCKS5 gateway must be added beside it, not instead of it.
+
+The final ingress model is:
+
+Browser / HTTP-aware app
+        ↓
+HTTP CONNECT Gateway
+        ↓
+transport.StreamDialer
+        ↓
+Active Profile
+
+Telegram / raw TCP app / SOCKS-aware app
+        ↓
+SOCKS5 Gateway
+        ↓
+transport.StreamDialer
+        ↓
+Active Profile
+
+Both inbound types converge on the same transport.StreamDialer.
+
+There must not be separate relay logic for HTTP CONNECT and SOCKS5.
+
+5.3 Why SOCKS5 Is Required
+
+HTTP CONNECT is enough for browsers and many HTTPS clients, but it is not enough for every application.
+
+SOCKS5 is required because it can carry arbitrary TCP CONNECT requests and explicitly transports the destination address and port. The TeleBridge design also identifies SOCKS5 TCP CONNECT as the correct MVP ingress because it can represent IPv4, domain names, and IPv6 destinations, while avoiding the complexity of UDP in the first version.
+
+This is especially important for Telegram-style opaque streams. The TeleBridge design states that the desired flow is:
+
+Telegram App → Local SOCKS5 Listener → Session Manager → Carrier Adapter → Relay Node → TCP Egress → Telegram DC
+
+The local gateway must therefore support SOCKS5 cleanly, but the gateway itself must not decode MTProto or become a Telegram-specific component.
+
+5.4 mhr-cfw Authenticity Requirement
+
+The gateway design must preserve the operational identity of mhr-cfw.
+
+mhr-cfw exposes local HTTP proxy and SOCKS5 ports, and the guide describes a local flow where browser, Telegram, or Xray traffic enters through HTTP proxy or SOCKS5 before the client applies the Google-fronted strategy.
+
+Therefore, the Falafel gateway must support both:
+
+HTTP CONNECT ingress for browser/system proxy usage.
+
+SOCKS5 ingress for Telegram, Xray, and raw TCP-capable applications.
+
+This matters because mhr-cfw’s original strategy is not merely “send requests to Apps Script.” Its local runtime distinguishes different classes of traffic. HTTP/HTTPS may follow the Apps Script path, while raw TCP/Telegram-style flows require a real stream path, upstream SOCKS5, Xray, full tunnel, or TeleBridge-like carrier. The mhr guide explicitly says that Apps Script alone cannot carry non-HTTP protocols such as MTProto, IMAP, SSH, or raw TCP as real tunneled streams.
+
+So the new gateway must keep the local ingress flexibility of mhr-cfw while using Falafel’s cleaner runtime model.
+
+5.5 Gateway Responsibilities
+
+The gateway is responsible for:
+
+Listening on configured local addresses.
+
+Enforcing local connection limits.
+
+Applying handshake deadlines.
+
+Parsing HTTP CONNECT or SOCKS5 requests.
+
+Rejecting malformed requests.
+
+Normalizing target host and port.
+
+Calling transport.StreamDialer.DialStream.
+
+Returning success only after upstream stream establishment.
+
+Running the bidirectional pump.
+
+Applying idle deadlines where configured.
+
+Closing all resources during shutdown.
+
+Emitting sanitized events.
+
+The gateway is not responsible for:
+
+Selecting remote workers.
+
+Selecting Google IPs.
+
+Selecting Cloudflare IPs.
+
+Performing Apps Script logic.
+
+Performing finalizer authentication.
+
+Encrypting route metadata.
+
+Applying destination allowlist policy.
+
+Doing replay protection.
+
+Managing TeleBridge sessions.
+
+Decoding application protocols.
+
+Those are profile, transport, finalizer, or TeleBridge responsibilities.
+
+5.6 Package Layout
+
+The target gateway package should be:
+
+internal/gateway/
+  manager.go
+  service.go
+  connect.go
+  socks5.go
+  target.go
+  errors.go
+  idle.go
+  tcp.go
+  test_helpers.go
+
+Existing Falafel gateway code should be preserved and either kept in gateway.go or moved to connect.go.
+
+Recommended minimal-change approach:
+
+Keep the existing file initially.
+
+Add new files around it.
+
+Do not rename files unless there is a strong reason.
+
+The safest implementation sequence is:
+
+1. Add GatewayService interface.
+2. Wrap existing HTTP CONNECT gateway as one GatewayService.
+3. Add GatewayManager.
+4. Add SOCKS5 gateway as a second GatewayService.
+5. Add integration tests proving both use the same StreamDialer.
+5.7 GatewayService Interface
+
+A gateway service is any local inbound listener.
+
+type Service interface {
+    Name() string
+    Addr() string
+    Serve(ctx context.Context) error
+}
+
+Manager:
+
+type Manager struct {
+    services []Service
+    logger   *logging.Logger
+}
+
+func NewManager(logger *logging.Logger, services ...Service) *Manager {
+    return &Manager{
+        services: services,
+        logger:   logger,
+    }
+}
+
+Start behavior:
+
+func (m *Manager) Serve(ctx context.Context) error {
+    errCh := make(chan error, len(m.services))
+    var wg sync.WaitGroup
+
+    for _, svc := range m.services {
+        svc := svc
+        wg.Add(1)
+        go func() {
+            defer wg.Done()
+            if err := svc.Serve(ctx); err != nil && ctx.Err() == nil {
+                errCh <- fmt.Errorf("%s: %w", svc.Name(), err)
+            }
+        }()
+    }
+
+    done := make(chan struct{})
+    go func() {
+        wg.Wait()
+        close(done)
+    }()
+
+    select {
+    case err := <-errCh:
+        return err
+    case <-ctx.Done():
+        <-done
+        return nil
+    case <-done:
+        return nil
+    }
+}
+
+The manager should not interpret profile logic. It only runs listeners.
+
+5.8 HTTP CONNECT Gateway Preservation
+
+The existing HTTP CONNECT gateway remains the base implementation.
+
+Preserve these behaviors:
+
+Bounded concurrency.
+
+Typed bind error.
+
+Handshake parsing.
+
+Header line size limit.
+
+CONNECT-only behavior.
+
+Pre-stream dial establishment timeout.
+
+No premature cancellation after stream establishment.
+
+Idle deadline wrapper.
+
+TCP tuning.
+
+Graceful shutdown with drain window.
+
+Bidirectional pump using transport.Pump.
+
+The current behavior is correct: the gateway parses a CONNECT request, calls the active StreamDialer, returns HTTP/1.1 200 Connection Established only after the upstream stream has been created, and then pumps both directions.
+
+This pattern must remain unchanged.
+
+The current tests around dial timeout, late success, context cancellation, malformed request, bind error, and stream copy must remain valid.
+
+5.9 HTTP CONNECT Protocol Rules
+
+The HTTP CONNECT gateway should support only this minimal form:
+
+CONNECT host:port HTTP/1.1
+Host: host:port
+
+
+Rules:
+
+Only CONNECT is accepted.
+
+host:port must parse with net.SplitHostPort.
+
+Port must be between 1 and 65535.
+
+Headers are consumed but not forwarded.
+
+Header line length must remain bounded.
+
+No request body is accepted before tunnel establishment.
+
+On parse failure, return 400 Bad Request.
+
+On upstream failure, return 502 Bad Gateway.
+
+On success, return 200 Connection Established.
+
+Do not implement ordinary HTTP forwarding in this gateway chapter. Legacy HTTP forwarding and MITM behavior belongs to mhr_bridge legacy mode, not to the core gateway.
+
+5.10 SOCKS5 Gateway Design
+
+The SOCKS5 gateway must be implemented as a new listener that uses the same transport.StreamDialer.
+
+It should support:
+
+SOCKS5 version 5.
+
+No-auth mode.
+
+Username/password mode.
+
+TCP CONNECT command.
+
+IPv4 destination.
+
+Domain-name destination.
+
+IPv6 destination.
+
+It should reject:
+
+Unsupported SOCKS version.
+
+Unsupported auth methods.
+
+Malformed auth.
+
+Wrong username/password.
+
+Unsupported command.
+
+UDP ASSOCIATE in MVP.
+
+BIND in MVP.
+
+Invalid address type.
+
+Invalid port.
+
+The TeleBridge document recommends SOCKS5 TCP CONNECT as the first ingress and explicitly excludes UDP ASSOCIATE from the first version because UDP complexity is unnecessary for the MVP.
+
+5.11 SOCKS5 Handshake Flow
+
+The SOCKS5 gateway flow:
+
+1. Accept TCP connection.
+2. Apply handshake deadline.
+3. Read greeting.
+4. Select auth method.
+5. If username/password is enabled, authenticate.
+6. Read CONNECT request.
+7. Parse target address and port.
+8. Clear handshake deadline.
+9. Call StreamDialer.DialStream(ctx, target).
+10. If upstream fails, send SOCKS5 failure reply.
+11. If upstream succeeds, send SOCKS5 success reply.
+12. Pump client ↔ upstream.
+
+Critical rule:
+
+The gateway must not send SOCKS5 success before DialStream succeeds.
+
+This is important for application behavior. If the gateway replies success too early and the upstream profile later fails, Telegram or another client receives a misleading connection state. The TeleBridge document also recommends that success replies should be sent only after the carrier has actually opened or the relay has at least accepted the stream.
+
+5.12 SOCKS5 Parser Contract
+
+Suggested internal parser types:
+
+type SOCKS5AuthMode string
+
+const (
+    SOCKS5AuthNone     SOCKS5AuthMode = "none"
+    SOCKS5AuthPassword SOCKS5AuthMode = "password"
+)
+type SOCKS5Options struct {
+    Addr              string
+    Dialer            transport.StreamDialer
+    Logger            *logging.Logger
+    MaxConnections    int
+    IdleTimeout       time.Duration
+    ShutdownGrace     time.Duration
+    HandshakeTimeout  time.Duration
+    DialEstablishTimeout time.Duration
+    BufferPool        *transport.BufferPool
+
+    AuthMode     SOCKS5AuthMode
+    Username     string
+    Password     string
+}
+
+Request parsing result:
+
+type SOCKS5Request struct {
+    Command byte
+    AddressType byte
+    Host string
+    Port int
+}
+
+Target conversion:
+
+func (r SOCKS5Request) Target() transport.Target {
+    return transport.Target{
+        Host: r.Host,
+        Port: r.Port,
+    }
+}
+
+The gateway should not preserve the address type in transport.Target unless a later chapter proves that profile routing needs it. If needed later, add metadata outside the core target contract rather than breaking every existing profile.
+
+5.13 SOCKS5 Authentication
+
+Default mode should be no-auth on loopback only.
+
+If the listener binds to anything other than loopback, authentication must be required unless public_bind_allowed explicitly permits unauthenticated binding.
+
+Recommended behavior:
+
+127.0.0.1 + no auth       allowed
+127.0.0.1 + auth          allowed
+0.0.0.0 + no auth         rejected unless explicitly allowed
+0.0.0.0 + auth            allowed only with public_bind_allowed
+LAN IP + no auth          rejected unless explicitly allowed
+LAN IP + auth             allowed only with public_bind_allowed
+
+SOCKS5 credentials must come from environment variables or secure local storage, not raw YAML.
+
+Logs must never include username/password.
+
+The observability contract should only log:
+
+Auth enabled: true/false.
+
+Auth failed count.
+
+Remote address category.
+
+Never log the password.
+
+5.14 SOCKS5 Reply Mapping
+
+SOCKS5 reply codes should be mapped consistently:
+
+0x00 succeeded
+0x01 general SOCKS server failure
+0x02 connection not allowed by ruleset
+0x03 network unreachable
+0x04 host unreachable
+0x05 connection refused
+0x06 TTL expired
+0x07 command not supported
+0x08 address type not supported
+
+Initial mapping:
+
+Malformed request → close or 0x01.
+
+Unsupported command → 0x07.
+
+Unsupported address type → 0x08.
+
+Policy rejection → 0x02.
+
+Dial timeout → 0x04 or 0x01.
+
+Upstream refused → 0x05.
+
+Unknown dial error → 0x01.
+
+Do not leak profile-internal error details to the SOCKS5 client.
+
+5.15 Target Normalization
+
+Both gateways must normalize the target into the same structure:
+
+type Target struct {
+    Host string
+    Port int
+}
+
+Rules:
+
+Host must not be empty.
+
+Port must be 1–65535.
+
+Domain names should be preserved as domains, not resolved locally by the gateway.
+
+IPv4 and IPv6 literals should be preserved as string form.
+
+The gateway must not perform DNS resolution unless a specific profile requires it through its own dialer.
+
+Reason: mhr_bridge, cdn_finalizer, reality, and TeleBridge may each have different DNS behavior. Gateway-level DNS resolution would destroy profile autonomy.
+
+5.16 Timeouts
+
+Timeouts must be split by phase.
+
+Handshake timeout:
+
+Used while reading HTTP CONNECT request or SOCKS5 negotiation.
+
+Dial establish timeout:
+
+Used while waiting for StreamDialer.DialStream before protocol success is returned.
+
+Idle timeout:
+
+Used after the tunnel is established to reclaim dead streams.
+
+Shutdown grace:
+
+Used during runtime stop to drain active connections.
+
+Do not use a single connection deadline for the entire lifetime of a stream.
+
+The existing Falafel behavior already clears the pre-stream deadline conceptually by separating dial establishment from live stream pumping. SOCKS5 must follow the same model.
+
+5.17 Pumping Rules
+
+After either gateway successfully establishes an upstream stream, it must call:
+
+transport.Pump(streamCtx, wrappedClient, upstream, bufferPool)
+
+Rules:
+
+Use the existing Falafel pump.
+
+Do not duplicate copy loops in the SOCKS5 gateway.
+
+Do not add profile-specific retry logic inside the gateway.
+
+Do not add reconnect logic inside the pump.
+
+Do not modify payload bytes.
+
+Do not inspect application protocol payloads.
+
+The Big Worm prototype also values sync.Pool and io.CopyBuffer for memory-bounded stream copying, but Falafel already has a cleaner central pump. The correct action is to preserve Falafel’s pump and reuse the good SOCKS5 ingress ideas, not import a second pump.
+
+5.18 TCP Tuning
+
+Both HTTP CONNECT and SOCKS5 accepted connections should apply the same TCP tuning:
+
+Enable TCP_NODELAY.
+
+Enable keepalive.
+
+Do not set aggressive keepalive periods unless configurable.
+
+Do not apply platform-specific socket options in the generic path unless tests exist for Windows, Linux, and macOS.
+
+The Big Worm SOCKS5 gateway demonstrates useful TCP tuning and stack-buffer handshake ideas, but its gateway also combines parsing, authentication, dispatch, and stream engine binding too tightly. Those concepts should be adapted into Falafel’s cleaner architecture, not copied wholesale.
+
+5.19 Gateway-Level Policy
+
+The gateway should enforce only local protocol safety.
+
+It may reject:
+
+Malformed requests.
+
+Unsupported methods.
+
+Unsupported commands.
+
+Invalid ports.
+
+Unsafe bind config.
+
+Missing SOCKS5 credentials when auth is required.
+
+It should not enforce remote destination policy in the first layer.
+
+Destination allowlist and open-proxy protection must be enforced by profile/finalizer/relay layers because those layers know the real remote trust boundary.
+
+However, the gateway may pass target metadata to the profile for policy evaluation.
+
+Example future extension:
+
+type StreamMetadata struct {
+    Ingress     string
+    ClientAddr  string
+    AuthUser    string
+    AddressType string
+}
+
+Do not add this to transport.Target yet unless required.
+
+5.20 Event and Logging Requirements
+
+The gateway should emit sanitized events.
+
+Required events:
+
+Gateway listener started.
+
+Gateway listener stopped.
+
+Connection accepted.
+
+Connection rejected.
+
+Handshake failed.
+
+Authentication failed.
+
+Target parsed.
+
+Dial started.
+
+Dial failed.
+
+Stream established.
+
+Stream closed.
+
+Shutdown grace expired.
+
+Fields:
+
+component = gateway
+gateway = http_connect | socks5
+listen_addr = sanitized local address
+target_port = numeric port
+target_host_hash = optional hash
+error_class = safe class
+
+Do not log:
+
+SOCKS5 username.
+
+SOCKS5 password.
+
+Raw target host by default.
+
+Route tokens.
+
+Auth keys.
+
+Payload bytes.
+
+5.21 Error Classes
+
+Introduce gateway error classes:
+
+type ErrorClass string
+
+const (
+    ErrClassProtocol      ErrorClass = "protocol"
+    ErrClassAuth          ErrorClass = "auth"
+    ErrClassPolicy        ErrorClass = "policy"
+    ErrClassDial          ErrorClass = "dial"
+    ErrClassTimeout       ErrorClass = "timeout"
+    ErrClassClientClosed  ErrorClass = "client_closed"
+    ErrClassShutdown      ErrorClass = "shutdown"
+    ErrClassInternal      ErrorClass = "internal"
+)
+
+These are for logs, GUI events, and tests.
+
+Do not expose raw internal errors to local clients.
+
+5.22 Interaction with Profiles
+
+The gateway interacts with profiles only through transport.StreamDialer.
+
+stream, err := dialer.DialStream(dialCtx, transport.Target{
+    Host: targetHost,
+    Port: targetPort,
+})
+
+Profile-specific behavior:
+
+postchiha: routes stream through its own worker/finalizer chain.
+
+reality_server: routes stream through embedded or configured Reality/Xray path.
+
+mhr_bridge: decides whether traffic goes through legacy GAS, direct Google route, Worker bootstrap, or direct Worker.
+
+cdn_finalizer: routes stream to CDN-facing finalizer.
+
+telebridge: may be used as a profile-internal subsystem for SOCKS-originated opaque streams.
+
+The gateway must not branch on profile name.
+
+5.23 Special Handling for mhr_bridge
+
+The gateway should not implement mhr-cfw logic directly.
+
+But it must preserve mhr-cfw’s local behavior:
+
+HTTP proxy mode must work.
+
+SOCKS5 mode must work.
+
+Applications can use either local listener.
+
+The profile decides the remote path.
+
+For mhr_bridge, the local gateway should hand the requested target to the profile. Then the profile may decide:
+
+Google-owned host → direct Google/SNI route.
+
+HTTP/HTTPS legacy-compatible host → Apps Script JSON relay.
+
+Stream-capable mode → Worker/fused stream.
+
+Raw TCP or Telegram-like traffic → TeleBridge/upstream SOCKS/finalizer path.
+
+This keeps mhr-cfw’s strategic behavior while avoiding gateway contamination.
+
+5.24 Special Handling for TeleBridge
+
+TeleBridge needs SOCKS5, but SOCKS5 should not be owned exclusively by TeleBridge.
+
+The same SOCKS5 gateway should be reusable by all profiles.
+
+TeleBridge-specific session behavior starts after the gateway normalizes the target and hands the connection to the active profile.
+
+The TeleBridge document separates the responsibilities clearly: SOCKS5 listener normalizes the connection; SessionManager handles lifecycle; Carrier moves the stream; Relay performs TCP egress and policy enforcement.
+
+So the gateway must stop at normalization and stream dispatch.
+
+5.25 Implementation Skeleton: SOCKS5 Gateway
+
+Suggested file:
+
+internal/gateway/socks5.go
+
+Constructor:
+
+func NewSOCKS5(opts SOCKS5Options) (*SOCKS5Gateway, error)
+
+Serve:
+
+func (g *SOCKS5Gateway) Serve(ctx context.Context) error
+
+Handle:
+
+func (g *SOCKS5Gateway) handle(ctx context.Context, conn net.Conn) {
+    defer conn.Close()
+
+    tuneTCP(conn)
+
+    if g.opts.HandshakeTimeout > 0 {
+        _ = conn.SetDeadline(time.Now().Add(g.opts.HandshakeTimeout))
+    }
+
+    if err := g.negotiateAuth(conn); err != nil {
+        g.logReject(err)
+        return
+    }
+
+    req, err := g.readRequest(conn)
+    if err != nil {
+        g.writeFailure(conn, socksGeneralFailure)
+        return
+    }
+
+    if req.Command != socksCmdConnect {
+        g.writeFailure(conn, socksCommandNotSupported)
+        return
+    }
+
+    _ = conn.SetDeadline(time.Time{})
+
+    target := transport.Target{Host: req.Host, Port: req.Port}
+
+    dialCtx, cancel := context.WithCancel(ctx)
+    defer cancel()
+
+    stream, err := g.opts.Dialer.DialStream(dialCtx, target)
+    if err != nil {
+        g.writeFailure(conn, mapDialError(err))
+        return
+    }
+    defer stream.Close()
+
+    if err := g.writeSuccess(conn); err != nil {
+        return
+    }
+
+    wrapped := wrapIdle(conn, g.opts.IdleTimeout, nil)
+    _ = transport.Pump(ctx, wrapped, stream, g.opts.BufferPool)
+}
+
+This is not final production code. It is the intended shape.
+
+5.26 SOCKS5 Stack Buffer Rule
+
+The SOCKS5 parser should avoid unnecessary heap allocation during handshake.
+
+A fixed stack buffer is appropriate for small control messages.
+
+Example:
+
+var buf [512]byte
+
+This is enough for most handshake steps, but domain names and username/password lengths must still be bounds-checked.
+
+Do not trust length bytes blindly.
+
+Rules:
+
+Username length must be bounded.
+
+Password length must be bounded.
+
+Domain length must be 1–255.
+
+Address type must be known.
+
+Read operations must use io.ReadFull.
+
+Malformed reads must close the connection without panic.
+
+This preserves the performance idea from Big Worm’s stack-based SOCKS5 handshake, but implements it safely inside Falafel’s gateway model.
+
+5.27 Configuration Interaction
+
+Chapter 4 introduced:
+
+base:
+  http_connect:
+    enabled: true
+    host: 127.0.0.1
+    port: 8085
+  socks5:
+    enabled: true
+    host: 127.0.0.1
+    port: 8086
+    auth_enabled: false
+
+Gateway construction rules:
+
+If http_connect.enabled is true, create HTTP CONNECT gateway.
+
+If socks5.enabled is true, create SOCKS5 gateway.
+
+At least one local gateway must be enabled.
+
+If both are enabled, both use the same active profile runtime dialer.
+
+If both bind to the same address, validation fails before runtime startup.
+
+5.28 Windows Considerations
+
+The Windows GUI must be able to start and stop gateways cleanly.
+
+Windows-specific requirements:
+
+Port already in use must produce a clear GUI error.
+
+Binding to privileged or unavailable addresses must produce a clear GUI error.
+
+Stopping the runtime must close listeners.
+
+Restart must not leave stale listeners.
+
+Loopback default should be 127.0.0.1, not 0.0.0.0.
+
+The GUI should show:
+
+HTTP proxy address.
+
+SOCKS5 proxy address.
+
+Active profile.
+
+Current state.
+
+Last error.
+
+5.29 Developer Tasks
+
+Task 5.1: Preserve current HTTP CONNECT gateway.
+
+Acceptance:
+
+Existing gateway tests pass.
+
+No change to current CONNECT behavior.
+
+Task 5.2: Add gateway.Service interface.
+
+Acceptance:
+
+Existing HTTP gateway can be wrapped as a service.
+
+Task 5.3: Add gateway.Manager.
+
+Acceptance:
+
+Manager can run one or more gateway services.
+
+Cancelling context stops all services.
+
+Task 5.4: Add SOCKS5Options.
+
+Acceptance:
+
+Constructor validates dialer, logger, address, connection limits, auth settings, and buffer pool.
+
+Task 5.5: Implement SOCKS5 no-auth negotiation.
+
+Acceptance:
+
+Client offering 0x00 no-auth receives success when no-auth mode is enabled.
+
+Task 5.6: Implement SOCKS5 username/password negotiation.
+
+Acceptance:
+
+Valid credentials pass.
+
+Invalid credentials fail.
+
+Credentials are not logged.
+
+Task 5.7: Implement SOCKS5 CONNECT parser.
+
+Acceptance:
+
+IPv4, domain, and IPv6 are parsed.
+
+BIND and UDP ASSOCIATE are rejected.
+
+Invalid address types are rejected.
+
+Task 5.8: Connect SOCKS5 to transport.StreamDialer.
+
+Acceptance:
+
+SOCKS5 target reaches fake dialer as transport.Target.
+
+Task 5.9: Send SOCKS5 success only after upstream establishment.
+
+Acceptance:
+
+A blocking or failing dialer never receives early success response.
+
+Task 5.10: Use existing transport.Pump.
+
+Acceptance:
+
+No second pump implementation exists inside SOCKS5 gateway.
+
+Task 5.11: Add shared TCP tuning helper.
+
+Acceptance:
+
+HTTP CONNECT and SOCKS5 use the same helper.
+
+Task 5.12: Add gateway event emission.
+
+Acceptance:
+
+Gateway start, stop, reject, dial failure, and stream close events are visible to runtime event sink.
+
+Task 5.13: Add config wiring.
+
+Acceptance:
+
+base.http_connect and base.socks5 create the correct listeners.
+
+Task 5.14: Add GUI-ready status fields.
+
+Acceptance:
+
+Runtime status exposes active listener addresses.
+
+5.30 Required Tests
+
+HTTP CONNECT regression tests:
+
+Existing CONNECT handshake test.
+
+Malformed request returns 400.
+
+Dial failure returns 502.
+
+Bind error is typed.
+
+Pre-stream timeout works.
+
+Late success after timeout closes stream.
+
+Dial context is not cancelled immediately after success.
+
+Client disconnect tears down dial context.
+
+Runtime cancellation propagates to active streams.
+
+SOCKS5 unit tests:
+
+Greeting with no-auth accepted.
+
+Greeting with unsupported methods rejected.
+
+Username/password success.
+
+Username/password failure.
+
+Malformed username/password packet rejected.
+
+CONNECT IPv4 parse.
+
+CONNECT domain parse.
+
+CONNECT IPv6 parse.
+
+Invalid port rejected.
+
+BIND rejected.
+
+UDP ASSOCIATE rejected.
+
+Unknown address type rejected.
+
+SOCKS5 integration tests:
+
+SOCKS5 client connects to fake dialer.
+
+Fake dialer receives correct target.
+
+Bytes flow client → upstream.
+
+Bytes flow upstream → client.
+
+Dial failure returns SOCKS5 failure.
+
+Blocking dialer does not produce early success.
+
+Context cancellation closes stream.
+
+Idle timeout closes idle stream.
+
+Manager tests:
+
+HTTP-only manager starts.
+
+SOCKS5-only manager starts.
+
+Dual gateway manager starts.
+
+Duplicate bind fails.
+
+Cancel stops both.
+
+Gateway bind failure cancels startup cleanly.
+
+Security tests:
+
+Public bind without opt-in rejected.
+
+SOCKS5 auth password is not present in logs.
+
+Raw target host is hidden when redaction is enabled.
+
+No unauthenticated LAN SOCKS listener is allowed by default.
+
+5.31 Failure Modes
+
+Malformed HTTP request:
+
+Return HTTP 400 and close.
+
+Malformed SOCKS5 greeting:
+
+Close or return no acceptable methods.
+
+Wrong SOCKS5 credentials:
+
+Return auth failure and close.
+
+Unsupported SOCKS5 command:
+
+Return command-not-supported.
+
+Upstream profile unavailable:
+
+Return HTTP 502 or SOCKS5 general failure.
+
+Dial establish timeout:
+
+Return protocol-level failure without pumping.
+
+Client closes early:
+
+Close upstream stream and cleanup.
+
+Upstream closes early:
+
+Half-close if supported, otherwise close.
+
+Runtime shutdown:
+
+Stop accepting new connections and drain active streams until grace expires.
+
+5.32 Non-Goals of This Chapter
+
+This chapter does not implement mhr_bridge transport.
+
+This chapter does not implement cdn_finalizer transport.
+
+This chapter does not implement TeleBridge sessions.
+
+This chapter does not implement UDP ASSOCIATE.
+
+This chapter does not implement MITM.
+
+This chapter does not implement ordinary HTTP forwarding.
+
+This chapter does not add profile-specific routing logic inside the gateway.
+
+5.33 Review Checklist
+
+Before Chapter 6 starts:
+
+HTTP CONNECT gateway behavior is unchanged.
+
+SOCKS5 gateway exists.
+
+Both gateways use the same transport.StreamDialer.
+
+Both gateways use the same transport.Pump.
+
+SOCKS5 supports IPv4, domain, and IPv6 CONNECT.
+
+SOCKS5 rejects UDP ASSOCIATE in MVP.
+
+SOCKS5 success is sent only after upstream stream establishment.
+
+Gateway manager can run one or both listeners.
+
+Config can enable/disable each listener.
+
+Public bind protection remains active.
+
+Logs and events are sanitized.
+
+All existing Falafel gateway and pump tests still pass.
+
+5.34 Chapter 5 Final Decision
+
+The gateway layer will remain simple, profile-neutral, and conservative.
+
+Falafel’s existing HTTP CONNECT gateway is preserved.
+
+SOCKS5 is added as a sibling ingress.
+
+Both gateways converge on transport.StreamDialer.
+
+Both gateways use the existing Falafel transport.Pump.
+
+mhr-cfw’s original local behavior is preserved by supporting both HTTP proxy and SOCKS5 entrypoints, but mhr-specific remote routing remains inside mhr_bridge.
+
+TeleBridge can rely on SOCKS5 ingress, but TeleBridge-specific session and carrier logic will live outside the gateway.
+
+The next chapter should refactor the existing postchiha and reality_server profiles into the new runtime model without changing their behavior.

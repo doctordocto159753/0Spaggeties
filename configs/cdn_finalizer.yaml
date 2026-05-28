@@ -1,0 +1,42 @@
+active_profile: cdn_finalizer
+base:
+  listen_host: 127.0.0.1
+  listen_port: 8085
+  public_bind_allowed: false
+profiles:
+  cdn_finalizer:
+    base:
+      secret_env: FALAFEL_CDN_FINALIZER_SECRET
+      finalizer_id: finalizer-prod-1
+      endpoints:
+        - name: cdn-primary
+          cdn_provider: iran-cdn
+          weight: 100
+          dial_addr: "203.0.113.10:443"
+          tls_server_name: "front.example.ir"
+          http_authority: "front.example.ir"
+          stream_path: "/stream"
+          health_url: "https://front.example.ir/health"
+    advanced:
+      enabled: true
+      pool:
+        strategy: health_aware
+      stream:
+        carrier: h2_post
+        persistent_channel: false
+        idle_timeout: 180s
+        max_session_duration: 900s
+        copy_buffer_kb: 64
+      auth:
+        key_id: k1
+        token_ttl: 30s
+      replay:
+        enabled: true
+        window: 120s
+        max_entries: 10000
+      policy:
+        allowed_ports: [443, 80, 5222]
+        deny_private_ip: true
+        deny_loopback: true
+        deny_link_local: true
+        hide_target_in_logs: true

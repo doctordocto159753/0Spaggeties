@@ -1,0 +1,1704 @@
+Chapter 9 — TeleBridge Module and Telegram Opaque Stream Path
+9.1 Purpose of This Chapter
+
+This chapter defines the TeleBridge module.
+
+TeleBridge is the subsystem responsible for carrying Telegram-style opaque TCP streams through a controlled carrier path without decoding MTProto, without simulating Web Telegram, and without becoming a Telegram client.
+
+The module exists because neither legacy Apps Script request/response relay nor normal HTTP forwarding can correctly carry all raw TCP protocols. The mhr guide explicitly states that Apps Script only understands HTTP request/response well and that protocols such as MTProto, IMAP, SSH, and raw TCP need another real tunnel path rather than plain Apps Script relay behavior.
+
+TeleBridge solves that specific gap by treating application traffic as an opaque stream.
+
+9.2 Core Decision
+
+The core decision is final:
+
+TeleBridge is a transport bridge, not an MTProto translator.
+
+The design document states this directly: the module should not decode MTProto, should not emulate Web Telegram, and should not become a Telegram client; its job is to take the raw stream produced by Telegram Desktop/Mobile through SOCKS5 or a similar adapter, carry it over a stable carrier such as HTTP/2, WebSocket, or gRPC, and reconnect it to Telegram DCs at the relay side.
+
+This means:
+
+Do not parse Telegram messages.
+
+Do not manage Telegram auth keys.
+
+Do not store Telegram sessions.
+
+Do not inspect message contents.
+
+Do not transform native Telegram protocol semantics.
+
+Do not implement Web Telegram.
+
+Do not implement Telegram API calls.
+
+The value of TeleBridge is stable transport, not protocol reconstruction.
+
+9.3 Architectural Position
+
+TeleBridge sits under the Falafel runtime as an independent subsystem.
+
+It can be used in two ways:
+
+First, as an internal module used by the Falafel client.
+
+Second, as an independently deployable telebridge-node binary with separate roles.
+
+The design document explicitly recommends that TeleBridge should work both as an internal Go package and as a separately runnable service, so the main program can dependency-inject it while production can run it through systemd or containers.
+
+Target architecture:
+
+Telegram Desktop / Telegram Mobile
+        ↓
+Local SOCKS5 Gateway
+        ↓
+TeleBridge Client Service
+        ↓
+Carrier Adapter: HTTP/2 POST streaming first
+        ↓
+TeleBridge Relay Node
+        ↓
+TCP Egress
+        ↓
+Telegram DC
+
+Inside Falafel:
+
+gateway.SOCKS5
+    ↓
+transport.StreamDialer
+    ↓
+telebridge.ClientDialer
+    ↓
+carrier.Open(...)
+    ↓
+relay / finalizer
+9.4 Scope
+
+TeleBridge scope includes:
+
+SOCKS5 TCP CONNECT ingress.
+
+Session creation.
+
+Session lifecycle management.
+
+Carrier selection.
+
+HTTP/2 POST streaming carrier.
+
+Future WebSocket carrier.
+
+Future gRPC bidirectional streaming carrier.
+
+Route metadata authentication.
+
+Replay protection.
+
+Endpoint selection.
+
+Retry and failover.
+
+Relay-side TCP egress.
+
+Destination allowlist.
+
+Observability.
+
+Graceful shutdown.
+
+Failure classification.
+
+Soak testing for long-lived streams.
+
+The design document defines the same scope: accepting SOCKS5, creating a session for each connection, selecting a carrier, carrying a full-duplex stream, authenticating lightweight metadata, managing endpoints, retry/failover, observability, and graceful shutdown.
+
+9.5 Non-Scope
+
+TeleBridge non-scope includes:
+
+Telegram client implementation.
+
+MTProto decode.
+
+MTProto encode.
+
+Telegram auth key management.
+
+Telegram session storage.
+
+Web Telegram conversion.
+
+Message content inspection.
+
+Payload modification.
+
+General VPN/TUN in the MVP.
+
+UDP ASSOCIATE in the MVP.
+
+QUIC in the MVP.
+
+The design document warns that if the project enters MTProto decode/encode, it stops being a transport node and becomes a full Telegram client.
+
+9.6 Required Roles
+
+TeleBridge should support three roles.
+
+client
+relay
+hybrid
+9.6.1 Client Role
+
+The client role runs on the user machine or near the user.
+
+It accepts local SOCKS5 streams or receives already-normalized streams from Falafel’s gateway.
+
+It creates a session.
+
+It seals route metadata.
+
+It selects a carrier endpoint.
+
+It opens the carrier stream.
+
+It pumps bytes.
+
+9.6.2 Relay Role
+
+The relay role runs on the remote side.
+
+It receives carrier streams.
+
+It validates auth metadata.
+
+It checks replay.
+
+It applies destination policy.
+
+It opens TCP egress to Telegram DC or another explicitly allowed target.
+
+It pumps bytes bidirectionally.
+
+9.6.3 Hybrid Role
+
+Hybrid role runs client and relay logic in one process.
+
+It is only for tests and development.
+
+It is not recommended for production because it increases failure-domain coupling. The design document makes the same point.
+
+9.7 Package Layout
+
+Recommended package structure:
+
+internal/telebridge/
+  service.go
+  config.go
+  dialer.go
+  session.go
+  stream_spec.go
+  errors.go
+
+  ingress/
+    socks5.go
+    adapter.go
+
+  carrier/
+    carrier.go
+    h2.go
+    websocket.go
+    grpc.go
+    duplex.go
+
+  auth/
+    aead.go
+    route_meta.go
+    replay_cache.go
+    keys.go
+
+  endpoint/
+    endpoint.go
+    static.go
+    health.go
+    scanner_provider.go
+    pool.go
+
+  relay/
+    server.go
+    handler_h2.go
+    handler_ws.go
+    egress_tcp.go
+    policy.go
+    pump.go
+
+  observability/
+    metrics.go
+    events.go
+    log.go
+
+cmd/telebridge-node/
+  main.go
+
+This matches the decomposition proposed in the TeleBridge design document: service, session, stream spec, ingress, carrier, auth, endpoint, relay, and observability.
+
+9.8 Integration with Falafel Runtime
+
+TeleBridge should integrate with Falafel in two ways.
+
+The first integration path is as a profile or profile submodule:
+
+active_profile: telebridge
+
+or later:
+
+active_profile: mhr_bridge
+mhr_bridge.advanced.opaque_stream.strategy: telebridge
+
+The second integration path is as a shared transport module that mhr_bridge or cdn_finalizer can delegate to.
+
+For MVP, implement it as an internal module first:
+
+type ClientDialer struct {
+    sessions *SessionManager
+    carrier  Carrier
+    auth     AuthCodec
+    endpoints EndpointProvider
+}
+
+Then expose it as a transport.StreamDialer:
+
+func (d *ClientDialer) DialStream(ctx context.Context, target transport.Target) (io.ReadWriteCloser, error)
+
+This preserves the Falafel rule: gateway uses transport.StreamDialer; profile/module decides the remote path.
+
+9.9 Gateway Interaction
+
+The gateway should not become TeleBridge-specific.
+
+Chapter 5 added SOCKS5 as a general gateway. TeleBridge uses it, but does not own it.
+
+Correct boundary:
+
+SOCKS5 Gateway:
+  parse SOCKS5
+  authenticate local client if configured
+  normalize target
+  call StreamDialer
+
+TeleBridge:
+  create session
+  seal route metadata
+  select carrier
+  open relay stream
+  pump bytes
+
+The TeleBridge design document says the SOCKS5 listener should normalize the connection and the SessionManager should make the next decision; it also says the old SecureGateway was doing too many things at once: listener, auth handler, parser, and dispatcher.
+
+Therefore, in Falafel, do not copy Big Worm’s gateway as-is.
+
+Use Falafel gateway as ingress.
+
+Use Big Worm ideas only where useful: stack-buffer parsing, TCP tuning, bounded connections, and support for IPv4/domain/IPv6.
+
+9.10 Session Manager
+
+The Session Manager is the heart of TeleBridge.
+
+It creates one session per accepted stream.
+
+It owns lifecycle, timeouts, counters, and cleanup.
+
+The design document explicitly states that sessions must not be held in a map without TTL, and that each session should have states such as opening, active, draining, closed, and failed.
+
+Suggested states:
+
+type SessionState string
+
+const (
+    SessionOpening SessionState = "opening"
+    SessionActive  SessionState = "active"
+    SessionDraining SessionState = "draining"
+    SessionClosed  SessionState = "closed"
+    SessionFailed  SessionState = "failed"
+)
+
+Session model:
+
+type Session struct {
+    ID        string
+    Target    transport.Target
+    ClientID  string
+    Ingress   string
+
+    CreatedAt time.Time
+    UpdatedAt atomic.Int64
+
+    State atomic.Value
+
+    BytesUp   atomic.Uint64
+    BytesDown atomic.Uint64
+
+    Cancel context.CancelFunc
+}
+
+Manager:
+
+type SessionManager struct {
+    sessions sync.Map
+    limits   SessionLimits
+    metrics  *Metrics
+}
+
+type SessionLimits struct {
+    MaxConcurrent int
+    OpenTimeout   time.Duration
+    IdleTimeout   time.Duration
+    DrainTimeout  time.Duration
+    MaxLifetime   time.Duration
+}
+
+Open contract:
+
+func (m *SessionManager) Open(ctx context.Context, req StreamRequest) (*Session, context.Context, error)
+
+Close contract:
+
+func (m *SessionManager) Close(id string, state SessionState, err error)
+9.11 Stream Spec
+
+The stream spec is the carrier-facing description of the stream.
+
+type StreamSpec struct {
+    SessionID  string
+    TargetHost string
+    TargetPort int
+    Protocol   string
+    CreatedAt  time.Time
+    ClientID   string
+    Ingress    string
+}
+
+Do not include payload.
+
+Do not include raw credentials.
+
+Do not include Telegram session information.
+
+Do not include MTProto auth keys.
+
+The target is routing metadata only.
+
+9.12 Carrier Interface
+
+Carrier is the layer that moves the stream from client-node to relay-node.
+
+The design document proposes exactly this contract:
+
+type Carrier interface {
+    Name() string
+    Open(ctx context.Context, spec StreamSpec, rw io.ReadWriteCloser) error
+    Health(ctx context.Context) CarrierHealth
+}
+
+The implementation should start with HTTP/2 POST streaming. The document also recommends WebSocket fallback and gRPC bidirectional streaming as later carriers.
+
+MVP carriers:
+
+h2_post
+
+Future carriers:
+
+websocket
+grpc_bidi
+9.13 HTTP/2 Carrier
+
+HTTP/2 POST streaming is the MVP carrier.
+
+Reasons:
+
+Go supports it well.
+
+It has flow control.
+
+It works with request-body and response-body streaming.
+
+It can be tested with fake relay servers.
+
+It fits the prior Big Worm/MegaWorm direction but fixes its lifecycle limitations.
+
+The design document recommends HTTP/2 POST streaming for MVP and requires two corrections: server-side true full-duplex behavior and an explicit duplex pump with close propagation, error classification, and byte counters.
+
+Client request:
+
+POST /telebridge/stream HTTP/2
+Content-Type: application/octet-stream
+Cache-Control: no-store
+X-TeleBridge-Route: <sealed route token>
+X-TeleBridge-Key-ID: <key id>
+X-TeleBridge-Wire: telebridge-h2-v1
+
+Request body:
+
+client stream bytes
+
+Response body:
+
+remote target response bytes
+
+Client implementation should return an io.ReadWriteCloser that the Falafel gateway can pump.
+
+9.14 WebSocket Carrier
+
+WebSocket is the fallback carrier.
+
+Use cases:
+
+HTTP/2 POST streaming is unreliable through a specific edge.
+
+The CDN/edge supports WebSocket better than request body streaming.
+
+Testing needs a simple bidirectional real-time channel.
+
+Rules:
+
+Do not implement WebSocket before HTTP/2 carrier works.
+
+Do not place route metadata in query string.
+
+Do not bypass auth.
+
+Use headers or an initial protected frame.
+
+Path:
+
+GET /telebridge/ws
+Upgrade: websocket
+X-TeleBridge-Route: <sealed route token>
+9.15 gRPC Carrier
+
+gRPC bidirectional streaming may be added for controlled deployments.
+
+It gives typed contracts, health checks, and clearer service definitions.
+
+Do not make it the MVP carrier.
+
+Use it later when both client and relay environments are controlled.
+
+9.16 AuthCodec and Route Metadata
+
+TeleBridge should protect routing metadata, not the full Telegram payload.
+
+The design document says the payload already passes through MTProto’s cryptographic layer, and re-encrypting the entire stream can add cost, artificial entropy, and debugging difficulty; the metadata such as target host, port, session ID, timestamp, and client ID must be protected with AEAD.
+
+Route metadata:
+
+type RouteMeta struct {
+    Version    int    `json:"v"`
+    SessionID  string `json:"sid"`
+    TargetHost string `json:"th"`
+    TargetPort int    `json:"tp"`
+    ClientID   string `json:"cid"`
+
+    IssuedAt   int64  `json:"iat"`
+    ExpiresAt  int64  `json:"exp"`
+    NonceID    string `json:"nonce"`
+
+    KeyID      string `json:"kid"`
+    PolicyHint string `json:"policy,omitempty"`
+}
+
+Auth interface:
+
+type AuthCodec interface {
+    SealRoute(meta RouteMeta) (string, error)
+    OpenRoute(token string) (RouteMeta, error)
+}
+
+Implementation requirements:
+
+AEAD.
+
+Key ID.
+
+Token TTL.
+
+Nonce uniqueness.
+
+Replay cache.
+
+Clock skew tolerance.
+
+Safe error classes.
+
+No route token logging.
+
+9.17 Replay Cache
+
+Replay protection is mandatory on the relay.
+
+type ReplayCache interface {
+    SeenOrStore(nonceID string, expiresAt time.Time) bool
+}
+
+Rules:
+
+Reject duplicate nonce.
+
+Reject expired token.
+
+Reject future token beyond allowed skew.
+
+Bound cache size.
+
+Expire entries.
+
+Use in-memory replay cache for single-node MVP.
+
+Use Redis or another shared store for multi-relay deployment.
+
+The TeleBridge document explicitly notes that existing token designs with timestamp only are not enough for production and that ExpiresAt and replay cache must be added.
+
+9.18 Endpoint Provider
+
+TeleBridge must not be locked to a single scanner or a single “golden IP.”
+
+The design document says the old GetGoldenIP() model should be generalized into an EndpointProvider, with static config, scanner provider, and health-aware provider as possible implementations.
+
+Interface:
+
+type EndpointProvider interface {
+    Pick(ctx context.Context, purpose string) (Endpoint, error)
+    Report(ctx context.Context, endpoint Endpoint, result DialResult)
+}
+
+Endpoint:
+
+type Endpoint struct {
+    Name       string
+    URL        string
+    SNI        string
+    HostHeader string
+    Weight     int
+    Priority   int
+    Carrier    string
+}
+
+Providers:
+
+static
+health_aware
+scanner
+failover
+weighted_round_robin
+
+Do not hardcode Cloudflare or one CDN into TeleBridge.
+
+9.19 Relay Egress
+
+Relay egress opens TCP to the destination.
+
+For Telegram mode, default policy should allow only Telegram DC targets and required ports.
+
+The design document states that Telegram TCP transport may use ports such as 80, 443, and 5222, and that the relay must not become a public open proxy; allowlist and auth are mandatory.
+
+Relay egress interface:
+
+type Egress interface {
+    Dial(ctx context.Context, meta RouteMeta) (net.Conn, error)
+}
+
+Policy:
+
+type Policy struct {
+    TargetMode string
+
+    AllowPorts   []int
+    AllowDomains []string
+    AllowCIDRs   []string
+
+    DenyPrivateRanges bool
+    DenyLoopback      bool
+    DenyLinkLocal     bool
+    DenyMulticast     bool
+}
+
+Default Telegram policy:
+
+policy:
+  target_mode: telegram
+  allow_ports: [80, 443, 5222]
+  deny_private_ranges: true
+9.20 Open Proxy Prevention
+
+This is a hard rule.
+
+The relay must reject:
+
+Missing route token.
+
+Invalid token.
+
+Expired token.
+
+Replay token.
+
+Unknown key ID.
+
+Disallowed target.
+
+Disallowed port.
+
+Private IP target by default.
+
+Loopback target by default.
+
+Malformed host.
+
+Unsupported carrier version.
+
+Open-proxy prevention must be enforced server-side even if the client has already checked the target.
+
+Client-side checks are UX.
+
+Relay-side checks are security.
+
+9.21 Duplex Pump
+
+TeleBridge needs an explicit duplex pump.
+
+Directions:
+
+client stream → carrier → relay → target
+target → relay → carrier → client stream
+
+Requirements:
+
+Two goroutines.
+
+Shared cancellation.
+
+Bounded buffers.
+
+Byte counters.
+
+Error classification.
+
+Half-close support where possible.
+
+Flush response writer where applicable.
+
+No payload logging.
+
+No unbounded buffering.
+
+The design document states that the existing prototype approach of using request body and response body may work, but lifecycle and half-close behavior are not explicit enough; TeleBridge needs a formal DuplexPump.
+
+Suggested interface:
+
+type DuplexPump struct {
+    BufferPool *sync.Pool
+    Metrics    PumpMetrics
+}
+
+func (p *DuplexPump) Run(ctx context.Context, a io.ReadWriteCloser, b io.ReadWriteCloser) PumpResult
+9.22 Relay HTTP/2 Handler
+
+Relay handler skeleton:
+
+func (s *Server) handleH2Stream(w http.ResponseWriter, r *http.Request) {
+    if r.Method != http.MethodPost {
+        http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+        return
+    }
+
+    token := r.Header.Get("X-TeleBridge-Route")
+    if token == "" {
+        http.Error(w, "missing route", http.StatusUnauthorized)
+        return
+    }
+
+    meta, err := s.auth.OpenRoute(token)
+    if err != nil {
+        s.metrics.AuthFail.Inc()
+        http.Error(w, "unauthorized", http.StatusUnauthorized)
+        return
+    }
+
+    if s.replay.SeenOrStore(meta.NonceID, time.Unix(meta.ExpiresAt, 0)) {
+        s.metrics.ReplayReject.Inc()
+        http.Error(w, "replay", http.StatusConflict)
+        return
+    }
+
+    if err := s.policy.Check(meta.TargetHost, meta.TargetPort); err != nil {
+        s.metrics.PolicyReject.Inc()
+        http.Error(w, "forbidden", http.StatusForbidden)
+        return
+    }
+
+    target, err := s.egress.Dial(r.Context(), meta)
+    if err != nil {
+        s.metrics.EgressFail.Inc()
+        http.Error(w, "bad gateway", http.StatusBadGateway)
+        return
+    }
+    defer target.Close()
+
+    w.Header().Set("Content-Type", "application/octet-stream")
+    w.Header().Set("Cache-Control", "no-store")
+    w.WriteHeader(http.StatusOK)
+
+    s.pumpHTTP2(r.Context(), r.Body, w, target)
+}
+
+The real implementation must support full-duplex streaming and safe shutdown.
+
+9.23 Success Reply Timing
+
+For SOCKS5 integration, success must be sent only after the carrier/relay path is accepted.
+
+The TeleBridge design document explicitly says the current style of replying success immediately after parse is insufficient; the gateway should reply success only when the carrier has really opened or the relay has accepted, so Telegram detects failures faster.
+
+This means:
+
+Gateway parses SOCKS5 request.
+
+TeleBridge attempts carrier open.
+
+Relay validates and accepts.
+
+Only then does local SOCKS5 gateway return success.
+
+If the carrier fails, local SOCKS5 returns a failure code.
+
+This is a key correctness rule.
+
+9.24 Configuration
+
+Client config:
+
+telebridge:
+  role: client
+  instance_id: client-001
+
+  session:
+    max_concurrent: 512
+    open_timeout: 8s
+    idle_timeout: 5m
+    drain_timeout: 10s
+    max_lifetime: 30m
+
+  carrier:
+    preferred: h2_post
+    fallback: [websocket]
+    h2:
+      endpoints:
+        - name: relay-primary
+          url: "https://edge.example.com/telebridge/stream"
+          sni: "edge.example.com"
+          host_header: "edge.example.com"
+          weight: 100
+      max_idle_conns: 512
+      read_buffer: 32768
+
+  auth:
+    key_id: k1
+    key_env: TELEBRIDGE_AUTH_KEY
+    token_ttl: 30s
+    replay_window: 2m
+
+  policy:
+    target_mode: telegram
+    allow_ports: [80, 443, 5222]
+    deny_private_ranges: true
+
+Relay config:
+
+telebridge:
+  role: relay
+  instance_id: relay-001
+
+  server:
+    listen: "127.0.0.1:8080"
+    h2_path: "/telebridge/stream"
+    ws_path: "/telebridge/ws"
+    health_path: "/health"
+    metrics_path: "/metrics"
+
+  auth:
+    key_id: k1
+    key_env: TELEBRIDGE_AUTH_KEY
+    token_ttl: 30s
+    clock_skew: 10s
+
+  replay:
+    backend: memory
+    window: 2m
+    max_entries: 100000
+
+  policy:
+    target_mode: telegram
+    allow_ports: [80, 443, 5222]
+    deny_private_ranges: true
+    deny_loopback: true
+    deny_link_local: true
+
+  limits:
+    max_concurrent_sessions: 1024
+    idle_timeout: 5m
+    max_session_duration: 30m
+    dial_timeout: 8s
+
+  observability:
+    log_level: info
+    metrics_listen: "127.0.0.1:9108"
+9.25 Client Runtime Modes
+
+TeleBridge client may run in three forms.
+
+9.25.1 Embedded in Falafel
+
+Falafel runtime builds TeleBridge ClientDialer.
+
+The gateway calls it through transport.StreamDialer.
+
+This is the main product integration.
+
+9.25.2 Standalone Client Node
+
+telebridge-node --role=client
+
+It runs its own SOCKS5 listener.
+
+Useful for testing and headless deployment.
+
+9.25.3 Hybrid Development Node
+
+telebridge-node --role=hybrid
+
+It starts local client and relay in one process.
+
+Only for tests and development.
+
+9.26 Relay Deployment
+
+Relay deployment artifacts:
+
+cmd/telebridge-node
+deploy/telebridge/docker-compose.yml
+deploy/telebridge/Dockerfile
+deploy/telebridge/systemd/telebridge-node.service
+deploy/telebridge/config.relay.example.yaml
+
+Operational constraints:
+
+Run as non-root.
+
+Use environment file for secrets.
+
+Expose relay only through intended edge/CDN/reverse proxy.
+
+Enable health endpoint.
+
+Enable metrics endpoint on localhost or private network.
+
+Use resource limits.
+
+No raw secrets in command line.
+
+9.27 Edge/Worker Integration
+
+If an edge Worker is used, it must be thin.
+
+Allowed:
+
+Forward stream.
+
+Normalize path.
+
+Reject wrong method.
+
+Serve basic health.
+
+Disallowed:
+
+Heavy cryptography.
+
+Long-lived session maps.
+
+Large buffering.
+
+Per-packet compression.
+
+Destination policy.
+
+Replay cache unless backed by Durable Object or shared storage.
+
+The TeleBridge design document explicitly states that if a Cloudflare Worker remains in the architecture, it should act as a lightweight postman and should not perform heavy crypto, large buffering, or long session coordination.
+
+9.28 Health and Observability
+
+Minimum metrics:
+
+active_sessions
+session_open_total
+session_fail_total
+bytes_up_total
+bytes_down_total
+carrier_open_latency_ms
+relay_dial_latency_ms
+egress_fail_total
+auth_fail_total
+replay_reject_total
+idle_timeout_total
+
+The TeleBridge document lists the same metrics as minimum observability requirements.
+
+Logs must be structured.
+
+Logs must not include:
+
+Payload bytes.
+
+Raw target host by default.
+
+Route tokens.
+
+Secrets.
+
+MTProto content.
+
+Telegram auth data.
+
+GUI/client status should show:
+
+Active sessions.
+
+Carrier state.
+
+Relay health.
+
+Last safe error class.
+
+Bytes up/down.
+
+Endpoint health.
+
+9.29 SLO Targets
+
+MVP SLOs:
+
+Text Telegram connection establishment under 2 seconds in normal conditions.
+
+No goroutine leaks after reconnect.
+
+Small-file stream passes without unbounded buffering.
+
+30 concurrent users with bounded memory.
+
+Relay outage produces clear client error.
+
+No zombie sessions after disconnect.
+
+These SLOs are directly aligned with the TeleBridge design document’s proposed MVP SLOs.
+
+9.30 Failure Modes
+
+Required handling:
+
+No endpoint available:
+
+Fail fast.
+
+Do not hold local connection forever.
+
+Relay rejected token:
+
+Return auth-class error.
+
+Do not treat as random network failure.
+
+Target refused:
+
+Return target-refused class.
+
+Close session cleanly.
+
+Half-close:
+
+Do not prematurely kill the whole session when one side closes upload but the other side may still send data.
+
+Idle timeout:
+
+Make it adaptive enough for Telegram update connections.
+
+Mobile sleep/network switch:
+
+Old sessions must eventually expire.
+
+New sessions must not be blocked by stale entries.
+
+Shutdown:
+
+Drain active sessions until grace expires.
+
+The design document identifies these failure modes explicitly and warns against zombie sessions and too-short idle timeouts for Telegram.
+
+9.31 Go Implementation Practices
+
+For each session:
+
+Create a child context.
+
+Parent it to the service context.
+
+Cancel it on close.
+
+Track state transitions.
+
+Track bytes.
+
+Use sync.Pool only for temporary byte buffers.
+
+Never put keys, tokens, metadata, or security-sensitive objects in sync.Pool.
+
+Use io.CopyBuffer with two goroutines.
+
+Classify each direction’s result.
+
+Use separate read/write deadlines where possible.
+
+Do not leave handshake deadlines on live streams.
+
+These rules mirror the TeleBridge design’s Go best practices.
+
+9.32 Required Security Controls
+
+Mandatory controls:
+
+AEAD-protected route metadata.
+
+Token expiry.
+
+Replay cache.
+
+Key ID.
+
+Key rotation plan.
+
+Relay destination allowlist.
+
+Deny private ranges by default.
+
+Deny loopback by default.
+
+No open proxy behavior.
+
+No payload logging.
+
+No raw target logging by default.
+
+TLS verification enabled.
+
+No production InsecureSkipVerify.
+
+The design document specifically calls out unchecked InsecureSkipVerify as unacceptable in production and requires real verification, pinning, or a safe custom verifier.
+
+9.33 Interaction with mhr_bridge
+
+mhr_bridge should delegate opaque raw TCP to TeleBridge when configured.
+
+Example:
+
+profiles:
+  mhr_bridge:
+    advanced:
+      opaque_stream:
+        strategy: telebridge
+
+Routing rule:
+
+If traffic is HTTP/HTTPS and compatible with mhr legacy or direct modes, mhr_bridge handles it.
+
+If traffic is Telegram/raw TCP-like and telebridge is configured, delegate.
+
+If not configured, return ErrOpaqueStreamRequiresTeleBridge.
+
+Do not force opaque streams into legacy Apps Script JSON.
+
+This preserves mhr-cfw’s original insight that Apps Script request/response relay is not enough for MTProto/raw TCP, while giving the new product a native stream path.
+
+9.34 Interaction with cdn_finalizer
+
+cdn_finalizer and TeleBridge share concepts:
+
+Route metadata.
+
+AEAD auth.
+
+Replay cache.
+
+Endpoint provider.
+
+HTTP/2 stream carrier.
+
+Relay TCP egress.
+
+Policy.
+
+However, they must remain separate modules.
+
+cdn_finalizer is a general profile.
+
+TeleBridge is an opaque stream subsystem primarily designed around Telegram-like SOCKS5 streams.
+
+Shared code can live in:
+
+internal/auth
+internal/endpoint
+internal/transport
+internal/observability
+
+Only extract shared code after tests prove both modules need the same semantics.
+
+Do not prematurely merge them.
+
+9.35 Implementation Phases
+Phase 9.1 — Module Skeleton
+
+Create internal/telebridge.
+
+Add config structs.
+
+Add ClientDialer.
+
+Add SessionManager.
+
+Add no-op carrier.
+
+Register as internal module.
+
+Phase 9.2 — HTTP/2 Carrier MVP
+
+Implement h2 client carrier.
+
+Implement h2 relay handler.
+
+Implement fake relay tests.
+
+Return io.ReadWriteCloser.
+
+Phase 9.3 — Auth and Replay
+
+Implement AEAD route metadata.
+
+Add key ID.
+
+Add token TTL.
+
+Add replay cache.
+
+Add server-side rejection paths.
+
+Phase 9.4 — TCP Egress Policy
+
+Implement relay policy.
+
+Allow Telegram ports.
+
+Deny private ranges.
+
+Deny loopback.
+
+Add fake Telegram DC test.
+
+Phase 9.5 — Duplex Pump
+
+Implement formal duplex pump.
+
+Add half-close tests.
+
+Add cancellation tests.
+
+Add byte counters.
+
+Phase 9.6 — Standalone Node
+
+Add cmd/telebridge-node.
+
+Support client, relay, and hybrid.
+
+Add config examples.
+
+Phase 9.7 — WebSocket Carrier
+
+Add after HTTP/2 carrier passes soak tests.
+
+Phase 9.8 — Observability and Diagnostics
+
+Add metrics.
+
+Add health.
+
+Add session table.
+
+Add CLI diagnostics.
+
+Phase 9.9 — Integration with mhr_bridge
+
+Add optional delegation path.
+
+Do not make it default until tested.
+
+9.36 Developer Tasks
+
+Task 9.1: Create internal/telebridge.
+
+Acceptance:
+
+Package builds with empty/no-op carrier.
+
+Task 9.2: Implement SessionManager.
+
+Acceptance:
+
+Sessions have IDs, states, TTL, counters, and cleanup.
+
+Task 9.3: Implement ClientDialer.
+
+Acceptance:
+
+Implements transport.StreamDialer.
+
+Task 9.4: Implement AuthCodec.
+
+Acceptance:
+
+Route metadata is sealed and opened correctly.
+
+Task 9.5: Implement replay cache.
+
+Acceptance:
+
+Duplicate nonce is rejected.
+
+Task 9.6: Implement HTTP/2 carrier.
+
+Acceptance:
+
+Fake relay receives request and returns stream.
+
+Task 9.7: Implement relay server.
+
+Acceptance:
+
+Relay validates auth, replay, and policy.
+
+Task 9.8: Implement TCP egress.
+
+Acceptance:
+
+Relay connects to fake Telegram DC.
+
+Task 9.9: Implement duplex pump.
+
+Acceptance:
+
+Bytes flow both directions; half-close is tested.
+
+Task 9.10: Implement endpoint provider.
+
+Acceptance:
+
+Static and health-aware providers work.
+
+Task 9.11: Implement cmd/telebridge-node.
+
+Acceptance:
+
+--role=client, --role=relay, and --role=hybrid parse and start.
+
+Task 9.12: Add metrics.
+
+Acceptance:
+
+Active session, bytes, auth failures, replay rejections, and egress failures are visible.
+
+Task 9.13: Add diagnostics.
+
+Acceptance:
+
+CLI can run relay health, auth test, stream echo test, and fake Telegram DC test.
+
+Task 9.14: Add mhr_bridge delegation hook.
+
+Acceptance:
+
+Opaque stream can return explicit “requires TeleBridge” or delegate when configured.
+
+9.37 Required Unit Tests
+
+Session tests:
+
+Session opens.
+
+Session closes.
+
+Session state transitions are valid.
+
+TTL cleanup works.
+
+Max concurrent limit works.
+
+Idle timeout works.
+
+Drain timeout works.
+
+Counters update.
+
+Auth tests:
+
+Valid token opens.
+
+Expired token rejects.
+
+Future token rejects.
+
+Tampered token rejects.
+
+Wrong key rejects.
+
+Unknown key ID rejects.
+
+Replay rejects.
+
+Route metadata round-trip works.
+
+Endpoint tests:
+
+Static provider picks endpoint.
+
+Health provider skips unhealthy endpoint.
+
+Failure reports degrade endpoint.
+
+All endpoints unavailable returns typed error.
+
+Carrier tests:
+
+HTTP/2 carrier opens stream.
+
+Carrier reports health.
+
+Carrier open timeout works.
+
+Carrier server rejects wrong method.
+
+Carrier server rejects missing token.
+
+Duplex pump tests:
+
+Client-to-target copy works.
+
+Target-to-client copy works.
+
+Half-close works.
+
+Context cancellation stops both directions.
+
+Byte counters match.
+
+No goroutine leak.
+
+Policy tests:
+
+Allowed Telegram port passes.
+
+Disallowed port rejects.
+
+Private IP rejects.
+
+Loopback rejects.
+
+Malformed host rejects.
+
+9.38 Required Integration Tests
+
+Fake Telegram DC test:
+
+Start fake Telegram DC.
+
+Start TeleBridge relay.
+
+Start TeleBridge client.
+
+Connect through SOCKS5.
+
+Send payload.
+
+Receive response.
+
+Verify checksum both directions.
+
+Relay auth rejection test:
+
+Client uses wrong key.
+
+Relay rejects.
+
+Local client receives failure.
+
+Replay test:
+
+Reuse token.
+
+Relay rejects second attempt.
+
+Endpoint failover test:
+
+Primary relay fails.
+
+Secondary selected.
+
+Stream succeeds.
+
+Half-close test:
+
+Client closes write.
+
+Target still sends data.
+
+Session drains correctly.
+
+Shutdown test:
+
+Start active sessions.
+
+Stop relay.
+
+Sessions close with classified error.
+
+No zombie sessions remain.
+
+9.39 Soak Tests
+
+Minimum soak tests:
+
+30 long-lived streams for 30 minutes.
+
+100 streams for 15 minutes.
+
+Random reconnects.
+
+Random target disconnects.
+
+Random relay resets.
+
+Random endpoint failures.
+
+Large payload transfer.
+
+Small frequent messages.
+
+Metrics to track:
+
+Goroutine count.
+
+Memory usage.
+
+Active sessions.
+
+Session open/fail counts.
+
+Bytes up/down.
+
+Idle timeouts.
+
+Egress failures.
+
+Auth failures.
+
+No unbounded memory growth.
+
+No session map leaks.
+
+No goroutine leaks.
+
+9.40 Security Tests
+
+Missing token rejected.
+
+Invalid token rejected.
+
+Expired token rejected.
+
+Replay token rejected.
+
+Unknown key rejected.
+
+Disallowed port rejected.
+
+Private range rejected.
+
+Loopback rejected.
+
+Payload not logged.
+
+Route token not logged.
+
+Secret not logged.
+
+Target hidden by default.
+
+TLS verification enabled.
+
+Insecure TLS rejected in production mode.
+
+Relay cannot be used as unauthenticated open proxy.
+
+9.41 Deployment Artifacts
+
+Required:
+
+cmd/telebridge-node/main.go
+deploy/telebridge/Dockerfile
+deploy/telebridge/docker-compose.yml
+deploy/telebridge/systemd/telebridge-node.service
+deploy/telebridge/config.client.example.yaml
+deploy/telebridge/config.relay.example.yaml
+docs/telebridge/README.md
+docs/telebridge/RUNBOOK.md
+
+Docker:
+
+Non-root user.
+
+Healthcheck.
+
+Secret through env or secret mount.
+
+No privileged mode.
+
+Resource limits documented.
+
+Systemd:
+
+Non-root user.
+
+Environment file.
+
+Restart on failure.
+
+No secrets in command-line args.
+
+9.42 Operational Runbook
+
+Runbook must include:
+
+How to deploy relay.
+
+How to set secret.
+
+How to configure client endpoint.
+
+How to test relay health.
+
+How to run fake Telegram DC test.
+
+How to rotate key.
+
+How to inspect metrics.
+
+How to interpret auth failures.
+
+How to interpret replay failures.
+
+How to interpret target policy failures.
+
+How to recover from relay outage.
+
+How to tune idle timeout.
+
+How to run soak test.
+
+9.43 Non-Goals of This Chapter
+
+Do not implement MTProto decoding.
+
+Do not implement Telegram API.
+
+Do not implement Web Telegram.
+
+Do not implement UDP ASSOCIATE.
+
+Do not implement QUIC.
+
+Do not replace Falafel gateway.
+
+Do not replace Falafel pump globally.
+
+Do not merge TeleBridge into mhr_bridge.
+
+Do not merge TeleBridge into cdn_finalizer.
+
+Do not create unauthenticated relay mode.
+
+9.44 Review Checklist
+
+Before Chapter 10 starts:
+
+TeleBridge module exists.
+
+ClientDialer implements transport.StreamDialer.
+
+SessionManager exists.
+
+HTTP/2 carrier works.
+
+Relay verifies auth.
+
+Replay cache works.
+
+Relay policy works.
+
+Fake Telegram DC integration passes.
+
+SOCKS5 success is not sent before carrier/relay acceptance.
+
+Duplex pump handles both directions.
+
+Half-close behavior is tested.
+
+Metrics exist.
+
+Logs are sanitized.
+
+Standalone telebridge-node starts in relay mode.
+
+No MTProto parsing exists.
+
+No open proxy behavior exists.
+
+Existing Falafel gateway and pump tests still pass.
+
+9.45 Chapter 9 Final Decision
+
+TeleBridge is an independent stream subsystem.
+
+It carries opaque Telegram-style streams.
+
+It does not decode MTProto.
+
+It does not become a Telegram client.
+
+It uses SOCKS5 ingress, session lifecycle, carrier abstraction, AEAD-protected routing metadata, replay protection, endpoint selection, relay-side TCP egress, and explicit duplex pumping.
+
+HTTP/2 POST streaming is the MVP carrier.
+
+WebSocket is the next fallback.
+
+gRPC bidirectional streaming is optional for controlled environments.
+
+The next chapter should define the shared authentication, envelope, replay protection, and policy layer used by mhr_bridge, cdn_finalizer, and TeleBridge without erasing the different trust boundaries of each module.

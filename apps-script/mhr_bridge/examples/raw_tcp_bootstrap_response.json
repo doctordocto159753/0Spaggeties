@@ -1,0 +1,6 @@
+{
+  "ticket": "base64url-payload.base64url-signature",
+  "carrier": "telebridge",
+  "expires_in": 30,
+  "note": "raw_tcp_is_not_carried_by_apps_script"
+}

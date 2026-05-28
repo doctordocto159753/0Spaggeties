@@ -1,0 +1,1490 @@
+Chapter 11 — Observability, Logging, Health, Diagnostics, and Runtime Status
+11.1 Purpose of This Chapter
+
+This chapter defines the observability architecture for the unified Falafel-based product.
+
+By this point, the product contains multiple profiles, gateways, remote relays, Workers, finalizers, and stream-oriented subsystems. Without a common observability layer, the system will become impossible to debug.
+
+The goal of Chapter 11 is to make the runtime observable without making it noisy, unsafe, or coupled to the GUI.
+
+The system must expose:
+
+Structured logs.
+Sanitized runtime events.
+Profile health.
+Gateway health.
+Endpoint health.
+Metrics.
+Diagnostics.
+GUI-visible status.
+CLI-visible debug output.
+Failure classification.
+Safe support bundles.
+
+The TeleBridge design explicitly states that the module is not production-ready without observability and lists minimum metrics such as active sessions, open/fail counts, bytes up/down, carrier latency, relay dial latency, egress failures, auth failures, replay rejections, and idle timeouts. It also requires structured logs that do not store raw payloads or sensitive targets.
+
+11.2 Core Decision
+
+Observability must be a shared runtime layer, not a profile-specific afterthought.
+
+Create:
+
+internal/observability/
+  event.go
+  sink.go
+  logger.go
+  metrics.go
+  health.go
+  diagnostics.go
+  snapshot.go
+  support_bundle.go
+
+The layer must be used by:
+
+internal/app
+
+internal/gateway
+
+internal/profile
+
+internal/mhrbridge
+
+internal/cdnfinalizer
+
+internal/telebridge
+
+server/cdn_finalizer
+
+cmd/telebridge-node
+
+The GUI must consume observability through stable APIs. It must not scrape log files, parse text logs, or import profile internals.
+
+11.3 Observability Principles
+
+The observability system follows these principles:
+
+Structured first.
+
+Sanitized by default.
+
+Low-cardinality metrics.
+
+Profile-aware but profile-neutral.
+
+No payload logging.
+
+No raw secrets.
+
+No raw route tokens.
+
+No raw target host by default.
+
+No full Apps Script deployment ID.
+
+No raw finalizer URLs in basic logs.
+
+Diagnostics must be explicit user actions.
+
+Debug mode must be local-only unless explicitly overridden.
+
+The mhr guide already treats diagnostics as first-class operational tools: test, scan-ips, and test-sni are used to separate relay health, IP selection, and SNI reachability problems. The unified product should preserve that diagnostic culture.
+
+11.4 Observability Layers
+
+The system needs four observability layers.
+
+11.4.1 Logs
+
+Logs are append-only structured records for humans and support bundles.
+
+They answer:
+
+What happened?
+
+Where did it happen?
+
+What component failed?
+
+What error class was involved?
+
+11.4.2 Events
+
+Events are runtime notifications for GUI and CLI.
+
+They answer:
+
+What should the user see right now?
+
+Did a profile start?
+
+Did a gateway bind fail?
+
+Did an endpoint degrade?
+
+11.4.3 Metrics
+
+Metrics are numeric time-series counters, gauges, and histograms.
+
+They answer:
+
+How many streams are active?
+
+How many auth failures happened?
+
+What is the average carrier open latency?
+
+How many bytes moved?
+
+11.4.4 Diagnostics
+
+Diagnostics are explicit tests requested by user or CLI.
+
+They answer:
+
+Does Apps Script work?
+
+Does the Worker work?
+
+Does the finalizer accept auth?
+
+Which SNI works?
+
+Which endpoint is healthy?
+
+Do not confuse these layers.
+
+Logs are not metrics.
+
+Metrics are not GUI status.
+
+Diagnostics are not background traffic unless explicitly scheduled.
+
+11.5 Package Interfaces
+11.5.1 Event
+type Event struct {
+    Time      time.Time         `json:"time"`
+    Level     Level             `json:"level"`
+    Component string            `json:"component"`
+    Code      string            `json:"code"`
+    Message   string            `json:"message"`
+    Fields    map[string]string `json:"fields,omitempty"`
+}
+
+Levels:
+
+type Level string
+
+const (
+    LevelDebug Level = "debug"
+    LevelInfo  Level = "info"
+    LevelWarn  Level = "warn"
+    LevelError Level = "error"
+)
+
+Event codes should be stable.
+
+Example:
+
+runtime.started
+gateway.listen_started
+profile.health_degraded
+mhr.script_cooldown
+telebridge.replay_rejected
+cdnfinalizer.policy_denied
+11.5.2 Sink
+type Sink interface {
+    Emit(Event)
+}
+
+Implementations:
+
+NoopSink
+ChannelSink
+RingBufferSink
+MultiSink
+LogSink
+
+The GUI should consume ChannelSink or RingBufferSink.
+
+The CLI can use LogSink.
+
+11.5.3 Metrics
+type Metrics interface {
+    Counter(name string, labels Labels) Counter
+    Gauge(name string, labels Labels) Gauge
+    Histogram(name string, labels Labels) Histogram
+}
+
+Keep this interface small. It can be backed by Prometheus later, but the app should not depend on Prometheus types everywhere.
+
+11.5.4 Health
+type HealthState string
+
+const (
+    HealthUnknown  HealthState = "unknown"
+    HealthStarting HealthState = "starting"
+    HealthReady    HealthState = "ready"
+    HealthDegraded HealthState = "degraded"
+    HealthFailed   HealthState = "failed"
+    HealthClosed   HealthState = "closed"
+)
+type Health struct {
+    State      HealthState       `json:"state"`
+    Component  string            `json:"component"`
+    Detail     string            `json:"detail,omitempty"`
+    LastError  string            `json:"last_error,omitempty"`
+    UpdatedAt  time.Time         `json:"updated_at"`
+    Fields     map[string]string `json:"fields,omitempty"`
+}
+
+Health is for status, not for deep logs.
+
+11.6 Runtime Status Model
+
+The GUI and CLI need one stable status object.
+
+type RuntimeStatus struct {
+    State         RuntimeState `json:"state"`
+    ActiveProfile string      `json:"active_profile"`
+
+    ListenAddrs []ListenerStatus `json:"listen_addrs"`
+
+    StartedAt time.Time `json:"started_at,omitempty"`
+    Uptime    string    `json:"uptime,omitempty"`
+
+    ProfileHealth Health `json:"profile_health"`
+    GatewayHealth []Health `json:"gateway_health"`
+    EndpointHealth []Health `json:"endpoint_health"`
+
+    Counters RuntimeCounters `json:"counters"`
+
+    LastError string `json:"last_error,omitempty"`
+}
+type ListenerStatus struct {
+    Name string `json:"name"`
+    Addr string `json:"addr"`
+    State string `json:"state"`
+}
+type RuntimeCounters struct {
+    ActiveStreams uint64 `json:"active_streams"`
+    StreamsOpened uint64 `json:"streams_opened"`
+    StreamsFailed uint64 `json:"streams_failed"`
+    BytesUp uint64 `json:"bytes_up"`
+    BytesDown uint64 `json:"bytes_down"`
+}
+
+Rules:
+
+No secrets.
+
+No raw tokens.
+
+No raw target host.
+
+No full deployment ID.
+
+No raw endpoint URL.
+
+11.7 Logging Design
+
+Use structured logs internally.
+
+Log record fields:
+
+time
+level
+component
+profile
+event_code
+stream_id
+session_id
+endpoint_name
+error_class
+duration_ms
+bytes_up
+bytes_down
+
+Allowed high-value components:
+
+runtime
+config
+gateway.http_connect
+gateway.socks5
+profile.postchiha
+profile.reality
+profile.mhr_bridge
+profile.cdn_finalizer
+telebridge.client
+telebridge.relay
+cdn_finalizer.server
+auth
+policy
+endpoint
+worker
+
+Do not log raw payloads.
+
+Do not log full target host by default.
+
+Do not log raw target IP in normal mode if hide_target_in_logs is enabled.
+
+Use internal/redact everywhere.
+
+11.8 Log Levels
+
+Default levels:
+
+error
+warn
+info
+debug
+trace
+
+Recommended production default:
+
+info
+
+Rules:
+
+error: user-impacting failure.
+
+warn: degraded path, fallback, endpoint cooldown, retry exhaustion.
+
+info: lifecycle, profile start, gateway start, diagnostics result, periodic summary.
+
+debug: local troubleshooting only.
+
+trace: development only.
+
+Debug mode must still redact secrets.
+
+Trace mode must not log payload bytes.
+
+11.9 Sanitization Rules
+
+All observability output must pass through redaction helpers.
+
+Redact:
+
+Secrets.
+
+Auth keys.
+
+Route tokens.
+
+Bootstrap tickets.
+
+Apps Script deployment IDs.
+
+Worker secrets.
+
+Finalizer secrets.
+
+Target hosts.
+
+Full endpoint URLs.
+
+Raw client IPs, unless local debug allows them.
+
+The mhr guide documents masking script IDs in logs and treating deployment IDs as sensitive enough to redact; that habit should become a global convention.
+
+11.10 Metrics Design
+
+Metric names must be stable and low-cardinality.
+
+Global runtime metrics:
+
+falafel_runtime_state
+falafel_runtime_uptime_seconds
+falafel_stream_active
+falafel_stream_open_total
+falafel_stream_fail_total
+falafel_bytes_up_total
+falafel_bytes_down_total
+falafel_gateway_connection_total
+falafel_gateway_reject_total
+
+Labels:
+
+profile
+gateway
+component
+error_class
+
+Do not use:
+
+Target host.
+
+Target URL.
+
+Deployment ID.
+
+Route token.
+
+Client IP.
+
+Full endpoint URL.
+
+11.11 Profile Metrics
+11.11.1 Postchiha
+falafel_postchiha_stream_open_total
+falafel_postchiha_stream_fail_total
+falafel_postchiha_worker_pick_total
+falafel_postchiha_worker_fail_total
+falafel_postchiha_edge_pick_total
+falafel_postchiha_replay_reject_total
+
+Labels:
+
+edge_mode
+error_class
+
+Do not label by raw worker URL.
+
+11.11.2 Reality
+falafel_reality_engine_start_total
+falafel_reality_engine_start_fail_total
+falafel_reality_stream_open_total
+falafel_reality_stream_fail_total
+falafel_reality_engine_close_total
+
+Labels:
+
+mode
+error_class
+
+Do not label by raw Reality endpoint.
+
+11.11.3 mhr_bridge
+falafel_mhr_stream_open_total
+falafel_mhr_stream_fail_total
+falafel_mhr_gas_request_total
+falafel_mhr_gas_fail_total
+falafel_mhr_script_cooldown_total
+falafel_mhr_sni_test_total
+falafel_mhr_worker_stream_total
+falafel_mhr_worker_fail_total
+falafel_mhr_direct_total
+
+Labels:
+
+mode
+path
+error_class
+
+Deployment ID must not be a metric label.
+
+11.11.4 cdn_finalizer
+falafel_cdn_stream_open_total
+falafel_cdn_stream_fail_total
+falafel_cdn_endpoint_pick_total
+falafel_cdn_endpoint_fail_total
+falafel_cdn_policy_denied_total
+falafel_cdn_auth_fail_total
+falafel_cdn_replay_reject_total
+
+Labels:
+
+endpoint_name
+error_class
+
+Endpoint name is allowed if operator-provided and not a URL.
+
+11.11.5 TeleBridge
+falafel_telebridge_active_sessions
+falafel_telebridge_session_open_total
+falafel_telebridge_session_fail_total
+falafel_telebridge_bytes_up_total
+falafel_telebridge_bytes_down_total
+falafel_telebridge_carrier_open_latency_ms
+falafel_telebridge_relay_dial_latency_ms
+falafel_telebridge_egress_fail_total
+falafel_telebridge_auth_fail_total
+falafel_telebridge_replay_reject_total
+falafel_telebridge_idle_timeout_total
+
+These match the TeleBridge minimum observability set: active sessions, session open/fail, byte counters, carrier latency, relay dial latency, egress fail, auth fail, replay reject, and idle timeout.
+
+11.12 Periodic Summary Logs
+
+The runtime should emit periodic summary logs.
+
+Default interval:
+
+60s
+
+mhr-cfw already uses periodic info-level stats for relay calls, cache hit rate, bytes relayed, and active/blacklisted scripts; the unified runtime should preserve that operational pattern.
+
+Suggested summary:
+
+{
+  "component": "runtime",
+  "event_code": "runtime.periodic_summary",
+  "active_profile": "mhr_bridge",
+  "active_streams": "12",
+  "streams_opened": "194",
+  "streams_failed": "3",
+  "bytes_up": "1842382",
+  "bytes_down": "9823144",
+  "endpoint_degraded": "1"
+}
+
+The summary must stay sanitized.
+
+11.13 Health Model
+
+Each component should expose health.
+
+type HealthReporter interface {
+    Health(ctx context.Context) observability.Health
+}
+
+Health reporters:
+
+Runtime
+HTTP CONNECT Gateway
+SOCKS5 Gateway
+Profile Runtime
+mhr Script Pool
+mhr SNI Pool
+mhr Worker Pool
+cdn Endpoint Pool
+cdn Finalizer Server
+TeleBridge Carrier
+TeleBridge Relay
+Worker Pool
+
+Health states must be conservative.
+
+If component cannot prove it is healthy, report unknown or degraded, not ready.
+
+11.14 Health Aggregation
+
+Runtime aggregates health as:
+
+failed    if app state failed
+degraded  if any required active component degraded
+ready     if all required active components ready
+starting  if startup in progress
+closed    if stopped
+
+Optional components should not degrade the whole runtime unless the active profile needs them.
+
+Example:
+
+If mhr_bridge mode is legacy_gas_json, Worker health does not affect runtime status.
+
+If mode is direct_worker, Worker health does affect runtime status.
+
+If SOCKS5 listener is disabled, SOCKS5 health is irrelevant.
+
+11.15 Diagnostics Framework
+
+Diagnostics are explicit test commands.
+
+Interface:
+
+type Diagnostic interface {
+    Name() string
+    Description() string
+    Run(ctx context.Context) DiagnosticResult
+}
+
+Result:
+
+type DiagnosticResult struct {
+    Name      string            `json:"name"`
+    Status    string            `json:"status"` // pass, fail, warning, skipped
+    Duration  time.Duration     `json:"duration"`
+    Message   string            `json:"message"`
+    Fields    map[string]string `json:"fields,omitempty"`
+    ErrorClass string           `json:"error_class,omitempty"`
+}
+
+Diagnostics must never mutate production config unless explicitly designed to do so.
+
+Example: test-sni may update in-memory test results. It must not permanently remove SNI entries unless the user clicks “Keep working only” or passes a specific CLI flag.
+
+11.16 Required Diagnostics
+11.16.1 Runtime
+runtime.check-config
+runtime.check-listeners
+runtime.support-bundle
+11.16.2 Gateway
+gateway.test-http-connect
+gateway.test-socks5
+11.16.3 mhr_bridge
+mhr.test-gas
+mhr.test-worker
+mhr.test-sni
+mhr.scan-google-ips
+mhr.show-script-pool
+mhr.show-worker-health
+
+The mhr guide already defines test, scan-ips, and test-sni as expected tools, and the UI exposes scan and SNI testing workflows.
+
+11.16.4 cdn_finalizer
+cdn.test-health
+cdn.test-auth
+cdn.test-stream
+cdn.test-policy
+cdn.show-endpoints
+11.16.5 TeleBridge
+telebridge.test-relay-health
+telebridge.test-auth
+telebridge.test-stream-echo
+telebridge.test-fake-telegram-dc
+telebridge.show-sessions
+11.16.6 Postchiha
+postchiha.test-worker
+postchiha.test-edge
+postchiha.test-envelope
+postchiha.show-worker-pool
+11.16.7 Reality
+reality.validate-config
+reality.test-xray-start
+reality.show-engine-mode
+11.17 Diagnostic Safety
+
+Diagnostics must obey these rules:
+
+Do not send arbitrary traffic unless user requested it.
+
+Do not test against random public targets.
+
+Use configured endpoints.
+
+Use fake echo targets for stream tests where possible.
+
+Do not log raw target host.
+
+Do not print raw secrets.
+
+Do not print full deployment IDs.
+
+Do not permanently change endpoint pools without explicit user action.
+
+Do not run heavy scan loops from GUI without rate limits.
+
+Big Worm’s scanner prototype uses bounded concurrency, cancellation after first success, and atomic state updates; those are good engineering patterns, but diagnostic scans in the final product must remain user-controlled and bounded.
+
+11.18 GUI Status Requirements
+
+The GUI main screen should show:
+
+Runtime state.
+
+Active profile.
+
+HTTP proxy address.
+
+SOCKS5 proxy address.
+
+Profile health.
+
+Endpoint health summary.
+
+Active stream count.
+
+Bytes up/down.
+
+Last safe error.
+
+Start/Stop buttons.
+
+Open logs button.
+
+Run diagnostics button.
+
+The mhr guide’s desktop UI includes config form, Start/Stop/Test controls, live traffic stats, and a log panel. The new GUI should preserve those UX ideas while making them profile-neutral.
+
+11.19 GUI Log Panel
+
+The GUI log panel should display events, not raw log file tails.
+
+Fields:
+
+time
+level
+component
+message
+safe details
+
+Filtering:
+
+level
+component
+profile
+error only
+
+Capabilities:
+
+Copy visible logs.
+
+Export support bundle.
+
+Clear view.
+
+Pause auto-scroll.
+
+Do not expose trace logs by default.
+
+Do not expose raw debug fields.
+
+11.20 CLI Observability Commands
+
+Required CLI commands:
+
+falafel status
+falafel logs
+falafel metrics
+falafel doctor
+falafel diag list
+falafel diag run <name>
+falafel support-bundle
+
+Examples:
+
+falafel status
+falafel diag run mhr.test-sni
+falafel diag run cdn.test-stream
+falafel diag run telebridge.test-fake-telegram-dc
+
+CLI must use the same runtime APIs as GUI.
+
+No duplicate diagnostic implementation in CLI.
+
+11.21 Metrics Export
+
+MVP:
+
+In-memory metrics snapshot exposed through runtime API.
+
+Next phase:
+
+Prometheus endpoint.
+
+Config:
+
+observability:
+  metrics:
+    enabled: true
+    listen: "127.0.0.1:9108"
+    format: prometheus
+
+Rules:
+
+Metrics endpoint binds to loopback by default.
+
+Public metrics bind requires explicit opt-in.
+
+No high-cardinality labels.
+
+No target host label.
+
+No endpoint URL label.
+
+No client IP label by default.
+
+11.22 Support Bundle
+
+Support bundle should include sanitized debugging data.
+
+Contents:
+
+Config with secrets removed.
+
+Runtime status.
+
+Recent events.
+
+Health snapshot.
+
+Metric snapshot.
+
+Diagnostic results.
+
+Version info.
+
+OS info.
+
+Go runtime info.
+
+Profile descriptor.
+
+Endpoint names, not full URLs unless sanitized.
+
+Excluded:
+
+Raw secrets.
+
+Route tokens.
+
+Payload.
+
+CA private key.
+
+Full target hosts.
+
+Full deployment IDs.
+
+Raw client IPs.
+
+Support bundle path:
+
+logs/support/falafel-support-<timestamp>.zip
+
+The user must explicitly create support bundles.
+
+11.23 Failure Classification
+
+Every major failure should map to a class.
+
+config_invalid
+secret_missing
+bind_failed
+profile_build_failed
+profile_start_failed
+gateway_protocol_error
+gateway_auth_failed
+dial_timeout
+endpoint_unavailable
+auth_failed
+replay_rejected
+policy_denied
+target_refused
+target_timeout
+stream_reset
+idle_timeout
+shutdown
+internal
+
+These classes are used consistently by logs, events, metrics, diagnostics, and GUI.
+
+Do not use raw error strings as the primary classification.
+
+11.24 Component-Specific Health Details
+Runtime
+
+Fields:
+
+state
+active_profile
+uptime
+last_error_class
+Gateway
+
+Fields:
+
+gateway_name
+listen_addr
+active_connections
+rejected_connections
+mhr_bridge
+
+Fields:
+
+mode
+gas_enabled
+script_total
+script_active
+script_cooldown
+sni_total
+sni_working
+worker_total
+worker_healthy
+last_error_class
+cdn_finalizer
+
+Fields:
+
+endpoint_total
+endpoint_healthy
+active_streams
+auth_fail_count
+policy_deny_count
+last_error_class
+TeleBridge
+
+Fields:
+
+active_sessions
+carrier
+relay_health
+endpoint_total
+endpoint_healthy
+auth_fail_count
+replay_reject_count
+idle_timeout_count
+Postchiha
+
+Fields:
+
+worker_total
+worker_healthy
+edge_total
+direct_edge_enabled
+last_error_class
+Reality
+
+Fields:
+
+engine_mode
+lazy_start_state
+last_error_class
+11.25 Runtime Event Codes
+
+Required event codes:
+
+runtime.config_loaded
+runtime.config_invalid
+runtime.starting
+runtime.started
+runtime.stopping
+runtime.stopped
+runtime.failed
+
+gateway.listen_started
+gateway.listen_failed
+gateway.connection_accepted
+gateway.connection_rejected
+gateway.stream_established
+gateway.stream_closed
+
+profile.build_started
+profile.build_failed
+profile.started
+profile.stopped
+profile.health_degraded
+
+mhr.gas_test_started
+mhr.gas_test_failed
+mhr.script_cooldown
+mhr.sni_test_result
+mhr.worker_degraded
+
+cdn.finalizer_health_ok
+cdn.finalizer_health_failed
+cdn.stream_rejected
+cdn.policy_denied
+
+telebridge.session_opened
+telebridge.session_failed
+telebridge.relay_rejected
+telebridge.replay_rejected
+telebridge.idle_timeout
+
+auth.token_rejected
+policy.target_denied
+
+Event codes must remain stable across releases.
+
+11.26 Background Health Loops
+
+Health loops must be bounded.
+
+Rules:
+
+Use context cancellation.
+
+Use jitter.
+
+Use backoff after repeated failure.
+
+Do not run heavy diagnostics automatically.
+
+Do not scan large IP ranges in the background unless configured.
+
+Do not create goroutine leaks.
+
+Do not overlap identical health checks.
+
+Example loop:
+
+func runHealthLoop(ctx context.Context, interval time.Duration, check func(context.Context) Health) {
+    ticker := time.NewTicker(jitter(interval))
+    defer ticker.Stop()
+
+    for {
+        select {
+        case <-ctx.Done():
+            return
+        case <-ticker.C:
+            hctx, cancel := context.WithTimeout(ctx, interval/2)
+            _ = check(hctx)
+            cancel()
+        }
+    }
+}
+11.27 Endpoint Degradation
+
+Endpoint health should degrade by error class.
+
+Network timeout:
+
+Temporary degradation.
+
+TLS verification error:
+
+Hard degradation.
+
+Auth failure:
+
+Configuration error, not endpoint flakiness.
+
+Policy denied:
+
+User/config error, not endpoint flakiness.
+
+HTTP 5xx:
+
+Temporary degradation.
+
+HTTP 429/quota:
+
+Cooldown.
+
+This mirrors the mhr script-pool behavior where quota/429-like errors should cool down the script, while auth failures are treated differently. The mhr guide describes multiple scripts and blacklisting/cooldown behavior after quota-type failures.
+
+11.28 Diagnostics Output Examples
+
+SNI diagnostic:
+
+{
+  "name": "mhr.test-sni",
+  "status": "pass",
+  "duration": "2.1s",
+  "fields": {
+    "tested": "5",
+    "working": "3",
+    "failed": "2"
+  }
+}
+
+Finalizer auth diagnostic:
+
+{
+  "name": "cdn.test-auth",
+  "status": "pass",
+  "duration": "430ms",
+  "fields": {
+    "endpoint": "cdn-primary",
+    "finalizer_id": "finalizer-prod-1"
+  }
+}
+
+TeleBridge relay diagnostic:
+
+{
+  "name": "telebridge.test-fake-telegram-dc",
+  "status": "pass",
+  "duration": "820ms",
+  "fields": {
+    "carrier": "h2_post",
+    "bytes_up": "128",
+    "bytes_down": "128"
+  }
+}
+
+No diagnostic result should contain raw token, secret, or payload.
+
+11.29 Config
+
+Add:
+
+observability:
+  log:
+    level: info
+    format: text
+    file_enabled: true
+    file_path: "./logs/falafel.log"
+    max_size_mb: 20
+    max_backups: 5
+    redact_targets: true
+
+  events:
+    ring_buffer_size: 2000
+    drop_debug_when_full: true
+
+  metrics:
+    enabled: true
+    backend: memory
+    prometheus:
+      enabled: false
+      listen: "127.0.0.1:9108"
+
+  diagnostics:
+    enabled: true
+    allow_heavy_scans: false
+    max_parallel_checks: 16
+
+  support_bundle:
+    enabled: true
+    output_dir: "./support"
+
+Public metrics bind requires explicit public_bind_allowed.
+
+11.30 Implementation Phases
+Phase 11.1 — Event Sink
+
+Implement event model, ring buffer, multi-sink, and runtime integration.
+
+Phase 11.2 — Structured Logging Adapter
+
+Wrap current Falafel logging so old code can log normally while new code emits structured fields.
+
+Preserve existing logging behavior where possible.
+
+Phase 11.3 — Health Model
+
+Add HealthReporter.
+
+Implement runtime, gateway, and profile health.
+
+Phase 11.4 — Metrics Interface
+
+Add internal metrics interface and in-memory backend.
+
+Phase 11.5 — Diagnostics Registry
+
+Add diagnostics registry and result model.
+
+Register runtime/gateway diagnostics first.
+
+Phase 11.6 — Profile Diagnostics
+
+Add mhr, cdn, telebridge, postchiha, and reality diagnostics.
+
+Phase 11.7 — GUI Status API
+
+Expose Status(), Events(), MetricsSnapshot(), and RunDiagnostic() to GUI controller.
+
+Phase 11.8 — Support Bundle
+
+Implement sanitized support bundle export.
+
+Phase 11.9 — Prometheus Export
+
+Optional after in-memory metrics are stable.
+
+11.31 Developer Tasks
+
+Task 11.1: Create internal/observability.
+
+Acceptance:
+
+Event, Health, Metrics, DiagnosticResult types exist.
+
+Task 11.2: Implement RingBufferSink.
+
+Acceptance:
+
+GUI can retrieve recent events.
+
+Task 11.3: Implement MultiSink.
+
+Acceptance:
+
+Event can go to log and GUI simultaneously.
+
+Task 11.4: Add runtime events.
+
+Acceptance:
+
+Start, stop, fail, config loaded, profile selected events emit.
+
+Task 11.5: Add gateway events.
+
+Acceptance:
+
+Listener start/fail, connection accepted, stream established, stream closed events emit.
+
+Task 11.6: Add profile health reporters.
+
+Acceptance:
+
+Postchiha, Reality, mhr_bridge, cdn_finalizer, and TeleBridge return health.
+
+Task 11.7: Implement in-memory metrics.
+
+Acceptance:
+
+Counters, gauges, histograms can be snapshotted.
+
+Task 11.8: Add metrics to gateway.
+
+Acceptance:
+
+Connection totals, active connections, rejects, and stream failures count.
+
+Task 11.9: Add metrics to TeleBridge.
+
+Acceptance:
+
+Minimum TeleBridge metrics exist.
+
+Task 11.10: Add diagnostics registry.
+
+Acceptance:
+
+CLI can list diagnostics.
+
+Task 11.11: Add mhr diagnostics.
+
+Acceptance:
+
+test-gas, test-worker, test-sni, and scan-google-ips run through registry.
+
+Task 11.12: Add cdn diagnostics.
+
+Acceptance:
+
+Health, auth, stream, and policy tests run through registry.
+
+Task 11.13: Add TeleBridge diagnostics.
+
+Acceptance:
+
+Relay health, auth, stream echo, and fake Telegram DC tests run through registry.
+
+Task 11.14: Add support bundle export.
+
+Acceptance:
+
+Bundle contains sanitized config, status, events, metrics, and diagnostic results.
+
+Task 11.15: Add redaction audit test.
+
+Acceptance:
+
+Test fails if secrets/tokens appear in emitted events or support bundle.
+
+11.32 Required Unit Tests
+
+Event tests:
+
+Event emits to channel.
+
+Ring buffer preserves last N events.
+
+Debug events drop first when full.
+
+MultiSink sends to all sinks.
+
+Sink does not panic on nil fields.
+
+Health tests:
+
+Runtime health aggregates profile health.
+
+Optional disabled component does not degrade runtime.
+
+Required degraded component degrades runtime.
+
+Closed profile reports closed.
+
+Metrics tests:
+
+Counter increments.
+
+Gauge sets.
+
+Histogram records.
+
+Snapshot is stable.
+
+No high-cardinality labels accepted for target host.
+
+Diagnostic tests:
+
+Registry rejects duplicate diagnostic.
+
+Unknown diagnostic returns error.
+
+Diagnostic timeout works.
+
+Diagnostic result sanitizes fields.
+
+Support bundle tests:
+
+Secrets removed.
+
+Tokens removed.
+
+Script IDs masked.
+
+Target host hashed.
+
+CA private key excluded.
+
+11.33 Required Integration Tests
+
+Runtime observability:
+
+Start runtime.
+
+Observe runtime.started.
+
+Start gateway.
+
+Observe gateway.listen_started.
+
+Open stream.
+
+Observe gateway.stream_established.
+
+Close stream.
+
+Observe gateway.stream_closed.
+
+Profile observability:
+
+mhr fake GAS failure produces mhr.gas_test_failed.
+
+mhr script quota response produces cooldown event.
+
+cdn policy denial increments metric and emits event.
+
+TeleBridge replay rejection increments metric and emits event.
+
+Reality lazy start state visible.
+
+Postchiha worker failure visible without raw URL.
+
+GUI status integration:
+
+Status returns active profile.
+
+Status returns listener addresses.
+
+Status returns sanitized last error.
+
+Support bundle integration:
+
+Bundle generated.
+
+Bundle opens.
+
+Bundle contains no raw secret.
+
+Bundle contains recent events and metric snapshot.
+
+11.34 Security Tests
+
+No raw secret in logs.
+
+No raw token in logs.
+
+No raw route token in events.
+
+No raw payload in logs.
+
+No full script ID in logs.
+
+No full endpoint URL in GUI status.
+
+No full target host when redaction enabled.
+
+No client IP by default.
+
+Debug mode still redacts secrets.
+
+Support bundle excludes CA private key.
+
+Prometheus labels do not include target host.
+
+11.35 Performance Tests
+
+Event emission overhead under load.
+
+Metrics update overhead under load.
+
+Ring buffer memory bounded.
+
+Diagnostics cannot spawn unbounded goroutines.
+
+Periodic summary does not block stream path.
+
+Log file rotation does not block stream path.
+
+Health loops stop after runtime shutdown.
+
+No goroutine leaks from metrics/diagnostics.
+
+The Big Worm scanner prototype uses cancellation after first successful candidate and a semaphore to cap concurrency. Similar concurrency discipline is required for diagnostics and endpoint checks in this product.
+
+11.36 Non-Goals of This Chapter
+
+Do not implement GUI layout.
+
+Do not implement packaging.
+
+Do not change profile protocol semantics.
+
+Do not change Postchiha envelope.
+
+Do not change mhr-cfw connection strategy.
+
+Do not replace existing Falafel logging abruptly.
+
+Do not force Prometheus dependency into every package.
+
+Do not store raw payloads for debugging.
+
+Do not create always-on heavy scanners.
+
+11.37 Review Checklist
+
+Before Chapter 12 starts:
+
+Observability package exists.
+
+Runtime emits events.
+
+Gateway emits events.
+
+Profile health exists.
+
+Metrics backend exists.
+
+Diagnostics registry exists.
+
+mhr diagnostics registered.
+
+cdn diagnostics registered.
+
+TeleBridge diagnostics registered.
+
+GUI can read status/events.
+
+Support bundle export works.
+
+Logs are structured or adapter-backed.
+
+Redaction tests pass.
+
+No secret/token/payload leakage.
+
+Existing Falafel tests still pass.
+
+mhr-cfw-style diagnostics are preserved.
+
+TeleBridge minimum metrics are implemented.
+
+11.38 Chapter 11 Final Decision
+
+The product will use one shared observability layer.
+
+Logs, events, metrics, health, diagnostics, and support bundles are separate but coordinated.
+
+The GUI consumes events and status from the runtime API.
+
+The CLI uses the same diagnostics and status APIs.
+
+mhr-cfw’s diagnostic spirit is preserved through test-gas, test-worker, test-sni, and scan-google-ips.
+
+TeleBridge receives production-grade metrics and health from the beginning.
+
+All observability output is sanitized by default.
+
+The next chapter should define the Windows GUI and runtime UX: profile selection, config editing, Start/Stop, log panel, diagnostics panel, status cards, safe warnings, and packaging behavior.

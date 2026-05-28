@@ -1,0 +1,61 @@
+active_profile: national_server
+
+base:
+  listen_host: 127.0.0.1
+  listen_port: 10808
+  public_bind_allowed: false
+  log_level: info
+  log_format: text
+  max_connections: 512
+  shutdown_grace: 10s
+  connection_idle_timeout: 90s
+
+profiles:
+  national_server:
+    base:
+      # Worker auth secret is loaded from the named environment variable.
+      # The YAML never contains the raw value.
+      secret_env: FALAFEL_NATIONAL_SECRET
+      workers:
+        - name: primary
+          edge_url: https://edge-a.example/stream
+          health_url: https://edge-a.example/health
+          weight: 100
+        - name: backup
+          edge_url: https://edge-b.example/stream
+          health_url: https://edge-b.example/health
+          weight: 50
+    advanced:
+      enabled: false
+      load_balancing:
+        strategy: failover
+        health_check:
+          enabled: true
+          interval: 30s
+          timeout: 5s
+          failure_threshold: 3
+          recovery_threshold: 2
+        retry:
+          max_attempts: 2
+          per_attempt_timeout: 10s
+      transport:
+        force_http2: true
+        disable_compression: true
+        idle_timeout: 90s
+        response_header_timeout: 15s
+        stream_copy_buffer_kb: 64
+
+  reality_server:
+    base:
+      server: ""
+      port: 0
+      uuid_env: ""
+      public_key_env: ""
+      short_id_env: ""
+      sni: ""
+
+  postchiha:
+    base:
+      postchi_secret_env: ""
+      postchi_workers: []
+      edge_workers: []

@@ -1,0 +1,8 @@
+{
+  "allowed_ports": [80, 443],
+  "block_private_ip": true,
+  "block_loopback": true,
+  "block_link_local": true,
+  "block_multicast": true,
+  "max_session_duration_seconds": 600
+}

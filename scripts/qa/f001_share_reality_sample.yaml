@@ -1,0 +1,11 @@
+server:
+  server: example.com
+  port: 443
+  sni: example.com
+  public_key: TEST_PUBLIC_KEY_DO_NOT_USE
+  short_id: abcd1234
+  flow: xtls-rprx-vision
+  fingerprint: chrome
+friends:
+  - label: samplefriend
+    uuid: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee

@@ -1,0 +1,823 @@
+Chapter 3 — Falafel Core Runtime and Interface Stabilization
+3.1 Purpose of This Chapter
+
+This chapter defines the stabilized core runtime architecture for the unified Falafel-based product.
+
+The objective is not to replace Falafel’s current runtime. The objective is to extract the existing runtime behavior into reusable, testable, GUI-compatible components while preserving the proven code paths.
+
+The current Falafel design already has an important correct abstraction: the gateway depends on transport.StreamDialer, not on profile-specific internals. This must remain the foundation.
+
+Chapter 3 introduces the missing layer above that abstraction: an application runtime that can be started by CLI, GUI, tests, or future service wrappers.
+
+3.2 Core Principle
+
+The new runtime must preserve this existing path:
+
+config.Load()
+    ↓
+profile-specific StreamDialer construction
+    ↓
+gateway.New(...)
+    ↓
+gateway.Serve(ctx)
+    ↓
+transport.Pump(...)
+
+This path is already structurally correct. The refactor must not break it.
+
+The first implementation goal is to move bootstrap logic out of cmd/relay/main.go into internal/app, without changing network behavior.
+
+The command should become thin. The runtime should become reusable.
+
+3.3 Current Runtime Shape
+
+The current cmd/relay does the following:
+
+It reads the config path.
+
+It loads typed config.
+
+It creates a logger.
+
+It resolves the active profile.
+
+It creates a signal-aware root context.
+
+It builds the selected profile dialer.
+
+It creates a shared stream buffer pool.
+
+It builds the HTTP CONNECT gateway.
+
+It runs the gateway until shutdown.
+
+This is good for a CLI binary, but insufficient for a GUI product because the GUI needs programmatic control over start, stop, status, logs, config reload, validation, and profile health.
+
+Therefore, the current bootstrap logic should be extracted into a reusable runtime service.
+
+3.4 Target Runtime Shape
+
+The target runtime should look like this:
+
+cmd/falafel-cli
+cmd/falafel-gui
+        ↓
+internal/app.Runtime
+        ↓
+internal/config
+internal/logging
+internal/profile
+internal/gateway
+internal/transport
+internal/observability
+
+The CLI and GUI must not construct profile internals directly.
+
+Only internal/app should perform runtime composition.
+
+Only profile packages should build profile-specific dialers.
+
+Only gateway packages should accept inbound local connections.
+
+Only transport packages should own full-duplex stream pumping.
+
+3.5 New Package Layout
+
+The following packages should be introduced or stabilized:
+
+internal/app
+  runtime.go
+  options.go
+  lifecycle.go
+  status.go
+  errors.go
+
+internal/profile
+  runtime.go
+  registry.go
+  factory.go
+  adapter.go
+  health.go
+
+internal/profile/postchiha
+internal/profile/reality
+internal/profile/mhrbridge
+internal/profile/cdnfinalizer
+
+internal/gateway
+  connect.go
+  socks5.go
+  manager.go
+
+internal/observability
+  events.go
+  sink.go
+  metrics.go
+
+The existing packages should remain:
+
+internal/config
+internal/logging
+internal/secrets
+internal/transport
+internal/worker
+internal/postchiha
+internal/reality
+internal/xray
+internal/share
+
+Important: the existing internal/postchiha and internal/reality packages do not need to be renamed immediately. New wrapper packages under internal/profile/... can call the existing implementation.
+
+This avoids unnecessary churn.
+
+3.6 Application Runtime Contract
+
+The application runtime is the object controlled by CLI or GUI.
+
+Proposed interface:
+
+type Runtime interface {
+    Start(ctx context.Context) error
+    Stop(ctx context.Context) error
+    Status() RuntimeStatus
+    Events() <-chan Event
+}
+
+Suggested concrete type:
+
+type App struct {
+    cfgPath string
+    cfg     *config.AppConfig
+
+    logger *logging.Logger
+
+    profile profile.Runtime
+
+    gateways []GatewayService
+
+    events EventSink
+
+    ctx    context.Context
+    cancel context.CancelFunc
+    wg     sync.WaitGroup
+
+    mu      sync.RWMutex
+    status  RuntimeStatus
+}
+
+The runtime must own lifecycle. The GUI must not manage goroutines directly.
+
+3.7 Runtime Status Model
+
+The GUI will need a stable status model.
+
+Suggested enum:
+
+type RuntimeState string
+
+const (
+    RuntimeStopped  RuntimeState = "stopped"
+    RuntimeStarting RuntimeState = "starting"
+    RuntimeRunning  RuntimeState = "running"
+    RuntimeStopping RuntimeState = "stopping"
+    RuntimeFailed   RuntimeState = "failed"
+)
+
+Suggested status struct:
+
+type RuntimeStatus struct {
+    State         RuntimeState
+    ActiveProfile string
+    ListenAddrs    []string
+    StartedAt      time.Time
+    LastError      string
+    ProfileHealth  profile.Health
+}
+
+This status must contain sanitized data only. It must not expose secrets, tokens, route metadata, raw destinations, or private keys.
+
+3.8 Profile Runtime Contract
+
+The current transport.StreamDialer is still the data-plane contract used by the gateway.
+
+However, the product needs a higher-level profile lifecycle contract.
+
+Proposed interface:
+
+type Runtime interface {
+    Name() string
+    Start(ctx context.Context) error
+    Stop(ctx context.Context) error
+    Dialer() transport.StreamDialer
+    Health(ctx context.Context) Health
+}
+
+This keeps compatibility with the existing gateway.
+
+The gateway continues to receive a transport.StreamDialer.
+
+The profile runtime adds lifecycle and health around it.
+
+Do not replace transport.StreamDialer in this phase.
+
+3.9 Why StreamDialer Must Stay
+
+The current StreamDialer contract is correct and should remain the central data-plane boundary.
+
+It has three strong properties:
+
+It hides profile-specific details from the gateway.
+
+It returns a standard io.ReadWriteCloser.
+
+It forces stream establishment to either succeed before bytes are forwarded or fail before the client receives success.
+
+This is exactly the right contract for HTTP CONNECT and future SOCKS5 ingress.
+
+Later modules such as mhr_bridge, cdn_finalizer, and TeleBridge should adapt to this contract rather than replacing it.
+
+3.10 Compatibility Adapter
+
+Existing profile implementations already return transport.StreamDialer.
+
+To avoid rewriting them, each profile wrapper should adapt the existing dialer into the new lifecycle contract.
+
+Example:
+
+type DialerRuntime struct {
+    name   string
+    dialer transport.StreamDialer
+    close  func()
+    health func(context.Context) profile.Health
+}
+
+func (r *DialerRuntime) Name() string {
+    return r.name
+}
+
+func (r *DialerRuntime) Start(ctx context.Context) error {
+    return nil
+}
+
+func (r *DialerRuntime) Stop(ctx context.Context) error {
+    if r.close != nil {
+        r.close()
+    }
+    return nil
+}
+
+func (r *DialerRuntime) Dialer() transport.StreamDialer {
+    return r.dialer
+}
+
+This allows postchiha and reality_server to enter the new runtime without behavioral changes.
+
+3.11 Profile Registry
+
+Profile selection must move out of cmd/relay.
+
+Current switch-based profile construction is acceptable for a CLI, but the final product needs a registry.
+
+Proposed factory interface:
+
+type Factory interface {
+    Name() config.ProfileName
+    Build(ctx context.Context, deps BuildDeps) (Runtime, error)
+}
+
+Dependencies:
+
+type BuildDeps struct {
+    Config *config.AppConfig
+    Logger *logging.Logger
+}
+
+Registry:
+
+type Registry struct {
+    factories map[config.ProfileName]Factory
+}
+
+func (r *Registry) Register(f Factory) error
+func (r *Registry) Build(ctx context.Context, name config.ProfileName, deps BuildDeps) (Runtime, error)
+
+Initial registered profiles:
+
+national_server      temporary compatibility profile
+postchiha            retained
+reality_server       retained
+mhr_bridge           new
+cdn_finalizer        new
+
+Even if national_server is not part of the final user-facing set, it should stay temporarily during migration so old tests and old config paths do not break prematurely.
+
+3.12 Application Startup Sequence
+
+The runtime startup sequence must be deterministic.
+
+1. Load config.
+2. Validate config.
+3. Initialize logger.
+4. Resolve active profile.
+5. Build profile runtime through registry.
+6. Start profile runtime.
+7. Build buffer pool.
+8. Build inbound gateways.
+9. Start gateways.
+10. Emit runtime running event.
+
+If any step fails, shutdown must clean up everything already started.
+
+Example failure behavior:
+
+If profile starts but gateway bind fails, the runtime must call profile.Stop() before returning error.
+
+If one gateway starts and the second gateway fails, the first gateway must be stopped.
+
+If config validation fails, no network component should be constructed.
+
+3.13 Application Shutdown Sequence
+
+Shutdown must also be deterministic.
+
+1. Move state to stopping.
+2. Cancel root runtime context.
+3. Stop accepting new inbound connections.
+4. Allow active streams to drain until shutdown grace expires.
+5. Stop profile runtime.
+6. Flush logs/events.
+7. Move state to stopped.
+
+The existing gateway already has graceful shutdown behavior. That behavior must be reused.
+
+Do not replace the gateway shutdown model unless tests prove a bug.
+
+3.14 Gateway Manager
+
+The current gateway is HTTP CONNECT only.
+
+The new product needs a manager that can run multiple local inbound listeners.
+
+Initial design:
+
+type GatewayService interface {
+    Name() string
+    Addr() string
+    Start(ctx context.Context) error
+}
+
+Gateway manager:
+
+type Manager struct {
+    services []GatewayService
+}
+
+func (m *Manager) StartAll(ctx context.Context) error
+
+Initial services:
+
+http_connect
+socks5
+
+HTTP CONNECT should wrap the existing gateway.Gateway.
+
+SOCKS5 should be added later, but it should use the same profile dialer.
+
+The final target:
+
+HTTP CONNECT listener ┐
+                      ├── transport.StreamDialer
+SOCKS5 listener       ┘
+3.15 HTTP CONNECT Preservation Plan
+
+The existing HTTP CONNECT gateway must be preserved.
+
+Specific details to preserve:
+
+Bounded concurrency through semaphore.
+
+Header line size limit.
+
+CONNECT establishment timeout.
+
+No pre-stream timeout after stream is established.
+
+TCP tuning.
+
+Idle timeout wrapper.
+
+Graceful shutdown.
+
+Full-duplex pump via transport.Pump.
+
+Half-close behavior through transport.HalfCloser.
+
+Do not rewrite these details.
+
+The implementation task is to rename or wrap, not replace.
+
+Suggested file movement:
+
+internal/gateway/gateway.go
+    ↓
+internal/gateway/connect.go
+
+But this should be done only if necessary. If moving creates unnecessary diff noise, keep the file name.
+
+3.16 Transport Pump Preservation Plan
+
+The existing transport.Pump must remain the default full-duplex copy engine.
+
+Allowed changes:
+
+Add optional metrics hooks.
+
+Add byte counters.
+
+Add stream ID in debug logs through caller-side wrappers.
+
+Add tests for cancellation and half-close edge cases.
+
+Disallowed changes in this phase:
+
+Replacing io.CopyBuffer.
+
+Removing buffer pool.
+
+Removing half-close support.
+
+Adding retry logic inside pump.
+
+Adding profile-specific logic inside pump.
+
+The pump must remain profile-neutral.
+
+3.17 Config Stabilization
+
+The existing config package already has strong validation behavior. It must be extended, not replaced.
+
+Required changes:
+
+Add profile names:
+
+ProfileMHRBridge    ProfileName = "mhr_bridge"
+ProfileCDNFinalizer ProfileName = "cdn_finalizer"
+
+Keep existing names during migration:
+
+ProfileNational
+ProfileReality
+ProfilePostchi
+
+Add profiles to ProfilesConfig:
+
+type ProfilesConfig struct {
+    National     NationalProfile     `yaml:"national_server"`
+    Reality      RealityProfile      `yaml:"reality_server"`
+    Postchi      PostchiProfile      `yaml:"postchiha"`
+    MHRBridge    MHRBridgeProfile    `yaml:"mhr_bridge"`
+    CDNFinalizer CDNFinalizerProfile `yaml:"cdn_finalizer"`
+}
+
+Add base listener config for future multi-inbound support:
+
+type BaseConfig struct {
+    ListenHost string `yaml:"listen_host"`
+    ListenPort int    `yaml:"listen_port"`
+
+    SOCKS5Enabled bool   `yaml:"socks5_enabled"`
+    SOCKS5Host    string `yaml:"socks5_host"`
+    SOCKS5Port    int    `yaml:"socks5_port"`
+
+    PublicBindAllowed bool `yaml:"public_bind_allowed"`
+
+    LogLevel string `yaml:"log_level"`
+    LogFormat string `yaml:"log_format"`
+
+    MaxConnections int `yaml:"max_connections"`
+
+    ShutdownGrace  time.Duration `yaml:"shutdown_grace"`
+    ConnectionIdle time.Duration `yaml:"connection_idle_timeout"`
+}
+
+Validation must keep the current public bind protection. Binding to 0.0.0.0 must remain opt-in.
+
+3.18 Runtime Error Model
+
+The runtime should classify errors.
+
+Suggested sentinel errors:
+
+var (
+    ErrConfigInvalid = errors.New("app: config invalid")
+    ErrProfileBuild  = errors.New("app: profile build failed")
+    ErrProfileStart  = errors.New("app: profile start failed")
+    ErrGatewayStart  = errors.New("app: gateway start failed")
+    ErrRuntimeState  = errors.New("app: invalid runtime state")
+)
+
+The GUI should receive user-safe errors. Developer logs can keep wrapped internal details.
+
+Example:
+
+User-facing: "Gateway failed to start. Port may already be in use."
+Developer log: "gateway: bind failed: listen 127.0.0.1:8085: bind: address already in use"
+3.19 Observability Contract
+
+The runtime must emit events independent of text logs.
+
+Reason: GUI needs structured events, while CLI can keep normal logs.
+
+Proposed event type:
+
+type Event struct {
+    Time      time.Time
+    Level     string
+    Component string
+    Message   string
+    Fields    map[string]string
+}
+
+Rules:
+
+All fields must be sanitized before emission.
+
+Secrets must never enter event payloads.
+
+Targets should be hashed or categorized, not emitted raw by default.
+
+Events should be buffered but bounded.
+
+If event channel is full, drop debug events first.
+
+3.20 Minimal Runtime API for GUI
+
+The GUI should depend on a small controller API.
+
+type Controller interface {
+    LoadConfig(path string) (*config.AppConfig, error)
+    ValidateConfig(cfg *config.AppConfig) error
+    Start(path string) error
+    Stop() error
+    Status() RuntimeStatus
+    Events() <-chan Event
+}
+
+The GUI must not import internal/postchiha, internal/reality, internal/worker, or internal/transport.
+
+This keeps GUI code clean and prevents accidental coupling.
+
+3.21 Migration Strategy
+Phase 3.1 — Extract internal/app
+
+Move the current logic from cmd/relay/main.go into internal/app.
+
+Do not change behavior.
+
+The CLI should become:
+
+func main() {
+    os.Exit(app.RunCLI(os.Args[1:], os.Stdout, os.Stderr))
+}
+Phase 3.2 — Introduce Profile Registry
+
+Move buildDialer logic into profile factories.
+
+At first, factories may call the exact same helper code currently used by cmd/relay.
+
+Goal: same behavior, cleaner ownership.
+
+Phase 3.3 — Wrap Existing Profiles
+
+Create wrappers for:
+
+profile/postchiha
+profile/reality
+profile/national
+
+Each wrapper returns a profile.Runtime backed by existing dialers.
+
+Phase 3.4 — Introduce Gateway Manager
+
+Wrap the existing HTTP CONNECT gateway as one managed service.
+
+Do not add SOCKS5 yet.
+
+The goal is to prove that the new runtime can start and stop the current gateway without behavior changes.
+
+Phase 3.5 — Add SOCKS5 Gateway
+
+Only after the HTTP CONNECT path is stable, add SOCKS5.
+
+SOCKS5 must use the same transport.StreamDialer.
+
+Phase 3.6 — Prepare New Profiles
+
+Add empty/stub profile factories for:
+
+mhr_bridge
+cdn_finalizer
+
+They should validate config and return clear “not implemented” errors until their chapters implement them.
+
+This prevents string/config drift early.
+
+3.22 Developer Tasks
+
+Task 3.1: Create internal/app.
+
+Files:
+
+internal/app/runtime.go
+internal/app/controller.go
+internal/app/status.go
+internal/app/errors.go
+internal/app/cli.go
+
+Acceptance:
+
+CLI still starts the existing active profile exactly as before.
+
+Task 3.2: Move bootstrap logic out of cmd/relay/main.go.
+
+Acceptance:
+
+cmd/relay/main.go contains only flag parsing and a call into internal/app.
+
+Task 3.3: Create internal/profile.
+
+Files:
+
+internal/profile/runtime.go
+internal/profile/registry.go
+internal/profile/health.go
+internal/profile/adapter.go
+
+Acceptance:
+
+Existing dialers can be wrapped without changing their code.
+
+Task 3.4: Implement profile factories for current profiles.
+
+Factories:
+
+national_server
+postchiha
+reality_server
+
+Acceptance:
+
+All current configs still load and build.
+
+Task 3.5: Add profile names for mhr_bridge and cdn_finalizer.
+
+Acceptance:
+
+Config parser recognizes the names, but runtime returns “not implemented” until later chapters.
+
+Task 3.6: Add gateway manager.
+
+Acceptance:
+
+Existing HTTP CONNECT gateway starts through the manager.
+
+Task 3.7: Add runtime status.
+
+Acceptance:
+
+Tests can assert stopped → starting → running → stopping → stopped.
+
+Task 3.8: Add event sink.
+
+Acceptance:
+
+Runtime emits profile selected, gateway listening, shutdown complete, and failure events.
+
+Task 3.9: Preserve existing pump.
+
+Acceptance:
+
+No behavioral change to transport.Pump.
+
+Task 3.10: Preserve existing gateway tests.
+
+Acceptance:
+
+Existing gateway tests pass unchanged or with minimal import-path updates.
+
+3.23 Required Tests
+Unit tests
+
+internal/app:
+
+Start with invalid config path.
+
+Start with invalid profile.
+
+Start twice returns state error.
+
+Stop before start is safe.
+
+Gateway bind failure stops profile.
+
+Profile start failure prevents gateway start.
+
+internal/profile:
+
+Registry rejects duplicate factory.
+
+Registry rejects unknown profile.
+
+Dialer adapter returns original dialer.
+
+Stop calls closer exactly once.
+
+internal/config:
+
+New profile names parse.
+
+Deprecated profile names still fail clearly.
+
+Public bind protection still works.
+
+SOCKS5 port validation works.
+
+Integration tests
+
+Start runtime with existing postchiha test config using fake worker.
+
+Start runtime with existing reality_server noxray test mode.
+
+Start runtime with current HTTP CONNECT gateway and fake dialer.
+
+Open a local CONNECT request and verify bytes pass through transport.Pump.
+
+Regression tests
+
+Existing Falafel tests must remain valid.
+
+Especially preserve:
+
+Config validation tests.
+
+Gateway parsing tests.
+
+Transport pump tests.
+
+Secret redaction tests.
+
+Reality profile tests.
+
+Postchiha envelope and replay tests.
+
+Worker pool tests.
+
+3.24 Non-Goals of This Chapter
+
+This chapter does not implement mhr_bridge.
+
+This chapter does not implement cdn_finalizer.
+
+This chapter does not implement TeleBridge.
+
+This chapter does not implement the GUI.
+
+This chapter does not redesign Postchiha.
+
+This chapter does not replace the existing transport pump.
+
+This chapter does not replace the existing HTTP CONNECT gateway.
+
+Its only job is to stabilize the core runtime so later chapters can add new modules safely.
+
+3.25 Review Checklist
+
+Before Chapter 4 starts, the following must be true:
+
+cmd/relay is thin.
+
+internal/app owns runtime lifecycle.
+
+Existing profiles still run through compatibility wrappers.
+
+transport.StreamDialer remains the gateway data-plane contract.
+
+transport.Pump remains unchanged or only observability-extended.
+
+HTTP CONNECT behavior remains compatible.
+
+Config supports future profile names.
+
+Runtime status exists.
+
+Runtime events exist.
+
+Tests prove no regression in existing Falafel behavior.
+
+3.26 Chapter 3 Final Decision
+
+The unified product will not replace Falafel’s core.
+
+It will extract Falafel’s current bootstrap into a reusable runtime, preserve transport.StreamDialer, preserve the existing HTTP CONNECT gateway, preserve the full-duplex pump, and introduce a clean profile registry above the current dialer model.
+
+The next chapter should define the configuration schema and profile manager in detail, including how new profiles such as mhr_bridge and cdn_finalizer are represented without contaminating the existing postchiha and reality_server configs.

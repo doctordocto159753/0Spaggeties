@@ -1,0 +1,30 @@
+telebridge:
+  role: relay
+  instance_id: relay-001
+  server:
+    listen: "127.0.0.1:8080"
+    h2_path: "/telebridge/stream"
+    ws_path: "/telebridge/ws"
+    health_path: "/health"
+    metrics_path: "/metrics"
+  auth:
+    key_id: k1
+    key_env: TELEBRIDGE_AUTH_KEY
+    token_ttl: 30s
+    clock_skew: 10s
+  replay:
+    backend: memory
+    window: 2m
+    max_entries: 100000
+  policy:
+    target_mode: telegram
+    allow_ports: [80, 443, 5222]
+    deny_private_ranges: true
+    deny_loopback: true
+    deny_link_local: true
+    deny_multicast: true
+  limits:
+    max_concurrent_sessions: 1024
+    idle_timeout: 5m
+    max_session_duration: 30m
+    dial_timeout: 8s

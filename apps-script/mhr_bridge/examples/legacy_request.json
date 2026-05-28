@@ -1,0 +1,12 @@
+{
+  "auth_key": "set-via-script-properties",
+  "mode": "legacy_gas_json",
+  "request": {
+    "method": "GET",
+    "url": "https://example.com/path",
+    "headers": {
+      "accept": "application/json"
+    },
+    "timeout_ms": 10000
+  }
+}

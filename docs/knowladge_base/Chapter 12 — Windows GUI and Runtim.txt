@@ -1,0 +1,1631 @@
+Chapter 12 — Windows GUI and Runtime UX
+12.1 Purpose of This Chapter
+
+This chapter defines the Windows GUI and runtime user experience for the unified Falafel-based product.
+
+The GUI must make the system usable without hiding the real architecture. It should expose profile selection, safe configuration, status, logs, diagnostics, and start/stop control, while keeping all network logic inside the Go runtime.
+
+The GUI is not a networking component.
+
+The GUI must not implement:
+
+Profile routing.
+
+Stream pumping.
+
+Apps Script logic.
+
+Worker stream protocol.
+
+TeleBridge sessions.
+
+Finalizer auth.
+
+Certificate generation internals.
+
+Endpoint selection.
+
+The GUI is a controller and observer for internal/app.Runtime.
+
+12.2 Core Decision
+
+The GUI talks only to the runtime controller API.
+
+The GUI should not import profile implementation packages such as:
+
+internal/postchiha
+internal/reality
+internal/mhrbridge
+internal/cdnfinalizer
+internal/telebridge
+internal/transport
+internal/worker
+
+The GUI may import:
+
+internal/app
+internal/config
+internal/observability
+
+The runtime remains authoritative. The GUI only calls:
+
+LoadConfig(path)
+ValidateConfig(cfg)
+SaveConfig(path, cfg)
+Start(path)
+Stop()
+Status()
+Events()
+RunDiagnostic(name)
+ExportSupportBundle()
+
+This boundary is mandatory. It prevents the GUI from becoming a second runtime implementation.
+
+12.3 UX Principles
+
+The GUI must follow these principles:
+
+Simple default path.
+
+Advanced settings hidden but available.
+
+Profile-specific forms.
+
+Safe warnings for risky settings.
+
+No raw secret entry unless explicitly allowed in local development.
+
+Environment variable names instead of secret values.
+
+Clear Start/Stop state.
+
+Visible logs.
+
+Visible health.
+
+One-click diagnostics.
+
+No ambiguous “connected” state.
+
+No silent fallback that changes security assumptions.
+
+mhr-cfw’s UX is a useful reference: its release includes a CLI executable, a desktop UI executable, and platform launchers; the UI provides config form, Start/Stop/Test controls, live traffic stats, and a log panel.
+
+The new GUI should preserve that practical UX style while making it profile-neutral.
+
+12.4 Recommended Technology
+
+Recommended GUI framework:
+
+Wails
+
+Reason:
+
+Go backend remains the runtime.
+
+Frontend can be simple HTML/TypeScript.
+
+Windows packaging is practical.
+
+Runtime APIs can be bound directly.
+
+Log/status updates can be streamed to frontend.
+
+Alternative:
+
+Fyne
+
+Fyne is acceptable if the project wants fewer web frontend dependencies, but Wails is better for a richer config/status/diagnostics interface.
+
+Final recommendation:
+
+Use Wails for the main Windows GUI.
+
+Keep CLI fully functional.
+
+Do not make the GUI mandatory for headless operation.
+
+12.5 Application Entry Points
+
+Target binaries:
+
+falafel.exe
+falafel-gui.exe
+falafel-cli.exe
+
+Practical packaging may combine CLI and GUI, but internal command boundaries should remain clean.
+
+Recommended layout:
+
+cmd/falafel-gui/
+  main.go
+
+cmd/falafel-cli/
+  main.go
+
+internal/gui/
+  controller.go
+  bindings.go
+  models.go
+  validation.go
+
+frontend/
+  src/
+    App.tsx
+    pages/
+    components/
+    stores/
+
+The GUI backend wraps internal/app.Controller.
+
+The frontend never calls profile packages directly.
+
+12.6 Runtime Controller API
+
+The GUI backend should expose a narrow controller.
+
+type GUIController struct {
+    app app.Controller
+}
+
+func (c *GUIController) LoadConfig(path string) (*ConfigViewModel, error)
+func (c *GUIController) SaveConfig(path string, cfg ConfigViewModel) error
+func (c *GUIController) ValidateConfig(cfg ConfigViewModel) ValidationResult
+func (c *GUIController) Start(path string) error
+func (c *GUIController) Stop() error
+func (c *GUIController) Status() RuntimeStatusView
+func (c *GUIController) RecentEvents() []EventView
+func (c *GUIController) RunDiagnostic(name string) DiagnosticResultView
+func (c *GUIController) ListDiagnostics() []DiagnosticDescriptorView
+func (c *GUIController) ExportSupportBundle() (string, error)
+
+Rules:
+
+View models are sanitized.
+
+Secrets are never returned.
+
+Raw route tokens are never returned.
+
+Full target hosts are not returned by default.
+
+Full Apps Script deployment IDs should be masked in readback.
+
+12.7 Main Window Layout
+
+Main window sections:
+
+Left sidebar:
+  Dashboard
+  Profiles
+  Configuration
+  Diagnostics
+  Logs
+  Support
+  Settings
+
+Top bar:
+  Runtime state
+  Active profile
+  Start / Stop button
+  Last error indicator
+
+Main content:
+  Selected page
+
+Bottom status strip:
+  HTTP proxy address
+  SOCKS5 proxy address
+  Active streams
+  Bytes up/down
+
+Default page:
+
+Dashboard
+
+The dashboard must answer four questions immediately:
+
+Is the runtime running?
+
+Which profile is active?
+
+Which local proxy addresses should I use?
+
+What is the latest safe error or warning?
+
+12.8 Dashboard
+
+Dashboard cards:
+
+Runtime State
+Active Profile
+HTTP Proxy
+SOCKS5 Proxy
+Profile Health
+Endpoint Health
+Active Streams
+Traffic
+Last Error
+
+Runtime state values:
+
+Stopped
+Starting
+Running
+Stopping
+Failed
+
+Profile health values:
+
+Ready
+Degraded
+Failed
+Closed
+Unknown
+
+Buttons:
+
+Start
+Stop
+Restart
+Open Logs
+Run Quick Test
+Export Support Bundle
+
+Rules:
+
+Start button disabled while starting.
+
+Stop button disabled while stopped.
+
+Restart should call Stop then Start through runtime controller.
+
+If config is invalid, Start disabled and validation errors shown.
+
+12.9 Profile Selection Page
+
+Profile cards:
+
+Postchiha
+Reality Server
+mhr_bridge
+cdn_finalizer
+
+Each card shows:
+
+Display name.
+
+Short description.
+
+Status.
+
+Required remote deployment.
+
+Supported local ingress.
+
+Whether shareable.
+
+Whether MITM is required.
+
+Recommended for current use.
+
+The descriptors come from profile factories, not hardcoded frontend text.
+
+Example descriptor:
+
+type ProfileDescriptor struct {
+    Name                 string
+    DisplayName          string
+    Description          string
+    Stability            string
+    Shareable            bool
+    SupportsHTTPConnect  bool
+    SupportsSOCKS5       bool
+    RequiresRemoteDeploy bool
+    RequiresMITM         bool
+}
+
+The GUI sets active_profile in config. It does not instantiate profiles directly.
+
+12.10 Configuration Page
+
+The configuration page has three layers.
+
+Basic
+Advanced
+Raw YAML
+Basic
+
+Shows the minimum fields needed to run the selected profile.
+
+Advanced
+
+Shows detailed profile-specific fields.
+
+Raw YAML
+
+Shows full YAML with validation and warnings.
+
+Raw YAML is useful for expert users and developer testing. It must not bypass validation.
+
+Changes made in form view and YAML view must remain synchronized.
+
+12.11 Base Config UX
+
+Base config form:
+
+HTTP CONNECT enabled
+HTTP host
+HTTP port
+SOCKS5 enabled
+SOCKS5 host
+SOCKS5 port
+SOCKS5 auth enabled
+Public bind allowed
+Max connections
+Idle timeout
+Shutdown grace
+Log level
+
+Warnings:
+
+If host is 0.0.0.0, show a warning.
+
+If SOCKS5 auth is disabled and bind is public, block save unless explicit advanced override exists.
+
+If both HTTP and SOCKS5 are disabled, block save.
+
+If ports conflict, block save.
+
+If port is already in use, show diagnostic warning.
+
+12.12 mhr_bridge UX
+
+The mhr_bridge page must preserve mhr-cfw-main’s identity.
+
+Basic fields:
+
+Mode
+Google IP
+Front SNI domain
+Apps Script Host
+Deployment ID(s)
+Auth key environment variable
+Worker endpoint
+Worker secret environment variable
+HTTP proxy port
+SOCKS5 proxy port
+Verify TLS
+
+Modes:
+
+legacy_gas_json
+direct_google
+bootstrap_worker
+direct_worker
+
+The UI must keep these concepts separate:
+
+Google IP.
+
+Front SNI domain.
+
+Apps Script Host.
+
+Deployment ID.
+
+Auth key environment variable.
+
+Worker endpoint.
+
+This is not cosmetic. mhr-cfw’s connection model depends on TLS going to a Google IP with a front SNI while the encrypted HTTP Host targets Apps Script. The guide also shows the operational config fields script_id, auth_key, google_ip, front_domain, listen_host, listen_port, socks5_port, and verify_ssl.
+
+Advanced fields:
+
+SNI pool
+Google IP list
+Script rotation strategy
+Script cooldown
+Direct hosts
+Worker pool
+TLS fingerprint mode
+Legacy MITM
+Brotli stripping
+Hop-by-hop header stripping
+Request size limit
+Response size limit
+
+mhr diagnostics buttons:
+
+Test Apps Script
+Test Worker
+Test SNI Pool
+Scan Google IPs
+Show Script Pool
+Show Worker Health
+
+The guide treats test, scan-ips, and test-sni as standard tools; the GUI must expose equivalent actions.
+
+12.13 SNI Pool Editor
+
+The SNI pool editor should have:
+
+Table columns:
+
+Enabled
+SNI host
+Last result
+Latency
+Last tested
+Action
+
+Actions:
+
+Add
+Remove
+Test selected
+Test all
+Keep working only
+Reset defaults
+
+Default pool can include:
+
+www.google.com
+mail.google.com
+drive.google.com
+docs.google.com
+calendar.google.com
+
+Rules:
+
+Testing all SNI entries does not automatically delete failed entries.
+
+“Keep working only” requires explicit click.
+
+Results are saved only when user clicks Save.
+
+The mhr guide describes a UI workflow where the SNI pool window tests entries and offers “Keep ✓ only” to trim the pool.
+
+12.14 Apps Script Deployment Helper
+
+The GUI may include a helper panel for Apps Script setup.
+
+It should show:
+
+Step 1: Open Apps Script project
+Step 2: Paste Code.gs
+Step 3: Deploy as Web App
+Step 4: Copy Deployment ID
+Step 5: Enter Deployment ID in config
+Step 6: Set auth key environment variable
+Step 7: Run Test Apps Script
+
+The GUI should not ask the user to paste raw auth_key into YAML.
+
+It should guide the user to set an environment variable.
+
+For compatibility with mhr-cfw-main, the GUI may show the Deployment ID field clearly because script IDs are part of the original operational model.
+
+12.15 MITM UX
+
+MITM is allowed only for specific legacy compatibility workflows.
+
+Rules:
+
+MITM disabled by default.
+
+MITM settings hidden under Advanced.
+
+Enabling MITM shows a warning.
+
+GUI explains where CA files are stored.
+
+GUI provides Install CA and Remove CA actions only if runtime implements them safely.
+
+GUI never displays CA private key.
+
+GUI never exports CA private key in support bundle.
+
+mhr-cfw release notes mention that config and MITM CA files are stored in a user data directory and that the private CA key remains local. The Windows path for mhr-style storage is %APPDATA%\mhrv-rs\; Falafel should use its own application directory but keep the same principle.
+
+12.16 cdn_finalizer UX
+
+Basic fields:
+
+Finalizer ID
+Secret environment variable
+Endpoint name
+Dial address
+TLS server name
+HTTP authority
+Stream path
+Health URL
+
+Advanced fields:
+
+Endpoint pool strategy
+Allowed ports
+Deny private ranges
+Deny loopback
+Token TTL
+Replay window
+Max sessions
+Idle timeout
+Max session duration
+
+Diagnostics:
+
+Test health
+Test auth
+Test stream
+Test policy
+Show endpoints
+
+Warnings:
+
+If auth secret env is missing, Start disabled.
+
+If policy allows all ports, warning.
+
+If private ranges are allowed, warning.
+
+If TLS verification disabled, blocking warning unless dev mode.
+
+12.17 TeleBridge UX
+
+TeleBridge can appear as:
+
+Standalone profile, or
+
+Advanced mhr_bridge opaque-stream strategy.
+
+Basic fields:
+
+Relay endpoint URL
+Relay ID
+Auth key environment variable
+Preferred carrier
+SOCKS5 port
+Allowed ports
+
+Advanced fields:
+
+Carrier fallback
+HTTP/2 path
+WebSocket path
+Session max concurrent
+Idle timeout
+Replay window
+Target mode
+Endpoint pool
+
+Diagnostics:
+
+Test relay health
+Test auth
+Test stream echo
+Test fake Telegram DC
+Show active sessions
+
+Important UX rule:
+
+Do not call this “Telegram client.”
+
+Call it:
+
+TeleBridge opaque stream transport
+
+The TeleBridge design explicitly says the module should be a transport bridge and must not decode MTProto or become a Telegram client.
+
+12.18 Postchiha UX
+
+Basic fields:
+
+Worker pool
+Edge route ID
+Outer secret env
+Inner secret env
+Finalizer/edge mode summary
+
+Advanced fields:
+
+Retry attempts
+Envelope TTL
+Replay window
+Direct-edge mode
+Worker cooldown
+Timeouts
+
+Diagnostics:
+
+Test worker
+Test edge
+Test envelope
+Show worker pool
+
+Rules:
+
+Do not show inner route metadata.
+
+Do not expose final target metadata.
+
+Do not merge inner and outer secrets.
+
+Do not display raw worker URLs in the basic dashboard.
+
+12.19 Reality UX
+
+Basic fields:
+
+Server
+Port
+SNI
+UUID env
+Public key env
+Short ID env
+Flow
+
+Advanced fields:
+
+Xray path
+Balancer
+Noxray test mode
+Share profile
+
+Actions:
+
+Validate config
+Test Xray start
+Generate share package
+Show engine mode
+
+Reality is the only profile that should expose friend-sharing in the first GUI iteration.
+
+The GUI should call internal/share or the same backend used by cmd/share-reality. It should not reimplement share packaging in frontend code.
+
+12.20 Logs Page
+
+The logs page displays runtime events and sanitized logs.
+
+Features:
+
+Filter by level
+Filter by component
+Filter by profile
+Search text
+Pause auto-scroll
+Copy selected
+Export visible logs
+Open support bundle
+
+Default view:
+
+info and above.
+
+Debug logs require explicit toggle.
+
+Trace logs require developer mode.
+
+Never show raw secrets, tokens, payload, CA private key, or full target hosts.
+
+12.21 Diagnostics Page
+
+Diagnostics page structure:
+
+Quick Tests
+Profile Tests
+Gateway Tests
+Advanced Tests
+
+Quick tests:
+
+Validate config
+Check listeners
+Test active profile
+
+Profile tests depend on active profile.
+
+mhr_bridge:
+
+Test Apps Script
+Test Worker
+Test SNI
+Scan Google IPs
+
+cdn_finalizer:
+
+Test health
+Test auth
+Test stream
+
+TeleBridge:
+
+Test relay
+Test auth
+Test fake Telegram DC
+
+Postchiha:
+
+Test worker
+Test edge
+
+Reality:
+
+Validate Xray
+Test engine start
+
+Diagnostics must be cancellable.
+
+Heavy scans require confirmation.
+
+The mhr guide’s operational diagnostic flow treats test as the first action when something is broken, because it separates “relay works” from “client config is wrong.” The GUI should follow the same troubleshooting sequence.
+
+12.22 Support Page
+
+Support page actions:
+
+Export support bundle
+Open config directory
+Open log directory
+Copy runtime status
+Reset UI state
+
+Support bundle must include:
+
+Sanitized config.
+
+Recent events.
+
+Health snapshot.
+
+Metrics snapshot.
+
+Diagnostic results.
+
+Version info.
+
+OS info.
+
+Excluded:
+
+Secrets.
+
+Tokens.
+
+Payload.
+
+CA private key.
+
+Full target hosts.
+
+Full deployment IDs.
+
+The support bundle must be created only on explicit user action.
+
+12.23 Settings Page
+
+Settings:
+
+Theme
+Language
+Log level
+Default config path
+Auto-open logs on failure
+Confirm before heavy diagnostics
+Developer mode
+
+Language:
+
+Initial GUI language can be English.
+
+Future Persian localization can be added after the technical UI stabilizes.
+
+Developer mode:
+
+Shows raw YAML.
+
+Enables trace logs.
+
+Enables experimental profiles.
+
+Still must not show secrets.
+
+12.24 Config Storage
+
+Windows default path:
+
+%APPDATA%\Falafel\
+
+Files:
+
+config.yaml
+logs\falafel.log
+support\
+ca\
+state\
+
+Rules:
+
+Config directory created on first run.
+
+Existing config loaded automatically.
+
+CLI can override config path.
+
+GUI shows current config path.
+
+CA private key stays local.
+
+Support bundle excludes ca\ca.key.
+
+mhr-cfw stores config and CA material in a per-user application data directory and uses config.toml plus local ca/ca.crt and ca/ca.key; Falafel should keep the same security principle while using its own product directory.
+
+12.25 First-Run Wizard
+
+First-run wizard steps:
+
+Welcome
+Choose profile
+Configure local proxy ports
+Configure selected profile
+Validate config
+Run profile test
+Start runtime
+Show proxy instructions
+
+For mhr_bridge:
+
+Choose mode
+Enter Google IP / front SNI
+Enter Apps Script deployment ID
+Set auth key env
+Run Test Apps Script
+Optional: configure Worker
+
+For Reality:
+
+Enter server details
+Set secret env vars
+Validate Xray config
+Optional: generate share package
+
+For cdn_finalizer:
+
+Enter endpoint
+Set secret env
+Run health/auth/stream test
+
+For Postchiha:
+
+Enter worker/edge config
+Set outer/inner secrets
+Run worker/edge test
+
+First-run wizard should not hide advanced config permanently. It only helps generate a valid starting config.
+
+12.26 Runtime State Machine in GUI
+
+GUI state follows runtime state.
+
+Stopped
+Starting
+Running
+Stopping
+Failed
+
+Button rules:
+
+Stopped:
+
+Start enabled.
+
+Stop disabled.
+
+Config editable.
+
+Starting:
+
+Start disabled.
+
+Stop enabled.
+
+Config locked.
+
+Running:
+
+Start disabled.
+
+Stop enabled.
+
+Config mostly locked.
+
+Diagnostics enabled.
+
+Stopping:
+
+Start disabled.
+
+Stop disabled.
+
+Config locked.
+
+Failed:
+
+Start enabled.
+
+Stop disabled.
+
+Config editable.
+
+Logs highlighted.
+
+Important: editing config while runtime is running should not silently change the active runtime. Require restart.
+
+12.27 Error Presentation
+
+Errors should have two layers.
+
+User-safe message:
+
+Gateway failed to start. Port 8085 may already be in use.
+
+Developer details:
+
+bind 127.0.0.1:8085: Only one usage of each socket address is normally permitted
+
+The GUI shows user-safe message by default.
+
+Developer details are expandable.
+
+Never show secrets.
+
+Never show raw tokens.
+
+Never show CA private key path with key content.
+
+12.28 Warnings
+
+Blocking warnings:
+
+Invalid config
+Missing required secret env
+Public bind without explicit opt-in
+SOCKS5 public bind without auth
+TLS verification disabled in production
+No gateway enabled
+No endpoint configured
+
+Non-blocking warnings:
+
+MITM enabled
+All ports allowed
+Private ranges allowed
+Heavy scan requested
+Worker endpoint degraded
+Script pool partially in cooldown
+
+User must explicitly acknowledge MITM and public bind warnings.
+
+12.29 Frontend Architecture
+
+Suggested frontend structure:
+
+frontend/src/
+  App.tsx
+  api/runtime.ts
+  stores/runtimeStore.ts
+  stores/configStore.ts
+  pages/Dashboard.tsx
+  pages/Profiles.tsx
+  pages/Configuration.tsx
+  pages/Diagnostics.tsx
+  pages/Logs.tsx
+  pages/Support.tsx
+  components/StatusCard.tsx
+  components/ProfileCard.tsx
+  components/LogViewer.tsx
+  components/DiagnosticRunner.tsx
+  components/ConfigEditor.tsx
+  components/SNIPoolEditor.tsx
+
+State:
+
+Runtime status poll every 1 second.
+
+Events stream or poll every 500ms.
+
+Diagnostics run on demand.
+
+Config saved only on user action.
+
+Avoid constantly writing config to disk.
+
+12.30 Backend GUI Bindings
+
+Suggested backend files:
+
+internal/gui/controller.go
+internal/gui/models.go
+internal/gui/config_mapper.go
+internal/gui/event_stream.go
+internal/gui/diagnostics.go
+internal/gui/support.go
+
+Responsibilities:
+
+Map internal config to view models.
+
+Validate config.
+
+Call runtime controller.
+
+Subscribe to events.
+
+Run diagnostics.
+
+Export support bundle.
+
+Do not implement network protocols.
+
+12.31 GUI Model Example
+type RuntimeStatusView struct {
+    State         string              `json:"state"`
+    ActiveProfile string             `json:"active_profile"`
+    HTTPProxy     string             `json:"http_proxy"`
+    SOCKS5Proxy   string             `json:"socks5_proxy"`
+    ProfileHealth string             `json:"profile_health"`
+    ActiveStreams uint64             `json:"active_streams"`
+    BytesUp       uint64             `json:"bytes_up"`
+    BytesDown     uint64             `json:"bytes_down"`
+    LastError     string             `json:"last_error,omitempty"`
+    Components    []ComponentHealthView `json:"components"`
+}
+type EventView struct {
+    Time      string            `json:"time"`
+    Level     string            `json:"level"`
+    Component string            `json:"component"`
+    Message   string            `json:"message"`
+    Fields    map[string]string `json:"fields,omitempty"`
+}
+
+All fields are sanitized before crossing into frontend.
+
+12.32 Profile Form Generation
+
+Preferred approach:
+
+Profile descriptors provide static metadata.
+
+The GUI uses hand-built forms for each supported profile.
+
+Do not rely entirely on auto-generated forms from struct tags.
+
+Reason:
+
+mhr_bridge needs careful UX to preserve concepts like Google IP, front SNI, GAS Host, script IDs, and Worker endpoints.
+
+cdn_finalizer needs endpoint separation.
+
+Postchiha needs secret separation.
+
+Reality needs safe sharing actions.
+
+Auto-generated forms will blur critical concepts.
+
+12.33 Raw YAML Editor
+
+Raw YAML editor requirements:
+
+Syntax highlighting.
+
+Validation button.
+
+Diff from saved config.
+
+Restore saved.
+
+Save.
+
+Warnings for risky fields.
+
+Secret scanning.
+
+If raw YAML includes raw-looking secrets, validation fails.
+
+The YAML editor must call the same config validation as CLI.
+
+12.34 Local Proxy Instructions
+
+After runtime starts, GUI should show usage instructions:
+
+HTTP proxy:
+  127.0.0.1:8085
+
+SOCKS5 proxy:
+  127.0.0.1:8086
+
+For browsers:
+
+Use HTTP proxy.
+
+For Telegram/Desktop or SOCKS-aware apps:
+
+Use SOCKS5 proxy.
+
+For system proxy:
+
+Use HTTP proxy where appropriate.
+
+mhr-cfw’s guide exposes HTTP proxy and SOCKS5 ports as normal user-facing concepts, and its config example includes both listen_port and socks5_port.
+
+12.35 Windows Integration
+
+Optional Windows features:
+
+Start minimized.
+
+Minimize to tray.
+
+Copy proxy settings.
+
+Open config directory.
+
+Open logs directory.
+
+Check port availability.
+
+Run as normal user by default.
+
+No admin required except certificate installation/removal.
+
+Do not auto-change system proxy in MVP.
+
+System proxy automation can be added later, but it increases support burden.
+
+12.36 Certificate UX
+
+Certificate actions:
+
+Install local CA
+Remove local CA
+Show CA status
+Open CA directory
+
+Only visible when selected profile/mode requires MITM.
+
+Rules:
+
+Do not install CA silently.
+
+Require confirmation.
+
+Explain that CA private key remains local.
+
+Do not export CA private key.
+
+Do not include CA private key in support bundle.
+
+Do not require admin unless needed by OS trust store.
+
+12.37 Developer Mode
+
+Developer mode enables:
+
+Raw YAML by default.
+
+Trace logging option.
+
+Experimental diagnostics.
+
+Internal component health.
+
+Event JSON view.
+
+Metric snapshot JSON.
+
+It still must not show:
+
+Secrets.
+
+Raw tokens.
+
+Payloads.
+
+CA private key.
+
+12.38 Implementation Phases
+Phase 12.1 — GUI Backend Controller
+
+Create internal/gui wrapper over internal/app.Controller.
+
+No frontend complexity yet.
+
+Phase 12.2 — Minimal Wails App
+
+Implement Dashboard, Start/Stop, status polling, and log/event view.
+
+Phase 12.3 — Config Load/Save
+
+Implement config form for base settings and active profile selection.
+
+Phase 12.4 — Profile Forms
+
+Add forms for Postchiha, Reality, mhr_bridge, and cdn_finalizer.
+
+Phase 12.5 — Diagnostics Page
+
+Wire diagnostics registry to GUI.
+
+Phase 12.6 — mhr SNI Pool Editor
+
+Add SNI pool table, test selected, test all, keep working only.
+
+Phase 12.7 — Support Bundle
+
+Add export support bundle action.
+
+Phase 12.8 — First-Run Wizard
+
+Add wizard after basic UI is stable.
+
+Phase 12.9 — Tray and Windows Polish
+
+Add tray icon, minimize behavior, and open-directory actions.
+
+12.39 Developer Tasks
+
+Task 12.1: Create cmd/falafel-gui.
+
+Acceptance:
+
+GUI starts and can call backend controller.
+
+Task 12.2: Create internal/gui.
+
+Acceptance:
+
+Backend exposes sanitized runtime status, events, config load/save, diagnostics, and support export.
+
+Task 12.3: Implement dashboard.
+
+Acceptance:
+
+Shows runtime state, active profile, proxy addresses, health, active streams, and traffic.
+
+Task 12.4: Implement Start/Stop.
+
+Acceptance:
+
+Start and Stop call runtime controller.
+
+State transitions are reflected.
+
+Task 12.5: Implement logs page.
+
+Acceptance:
+
+Shows sanitized events from ring buffer.
+
+Filtering works.
+
+Task 12.6: Implement config editor.
+
+Acceptance:
+
+Loads config from %APPDATA%\Falafel\config.yaml.
+
+Saves config.
+
+Validates before saving.
+
+Task 12.7: Implement profile selection.
+
+Acceptance:
+
+Profile descriptors populate cards.
+
+Selecting a profile updates active_profile.
+
+Task 12.8: Implement mhr_bridge form.
+
+Acceptance:
+
+Google IP, front SNI, GAS Host, Deployment IDs, auth env, mode, Worker endpoint, and SNI pool are separate fields.
+
+Task 12.9: Implement SNI pool editor.
+
+Acceptance:
+
+Test all and keep working only work through diagnostics API.
+
+Task 12.10: Implement cdn_finalizer form.
+
+Acceptance:
+
+DialAddr, TLSServerName, HTTPAuthority, StreamPath, and FinalizerID remain separate fields.
+
+Task 12.11: Implement TeleBridge form or advanced section.
+
+Acceptance:
+
+Relay endpoint, Relay ID, auth env, carrier, and SOCKS5 usage are clear.
+
+Task 12.12: Implement Reality form.
+
+Acceptance:
+
+Reality secrets are env-var fields, and share-generation action calls backend.
+
+Task 12.13: Implement Postchiha form.
+
+Acceptance:
+
+Outer and inner secrets are separate env-var fields.
+
+Task 12.14: Implement diagnostics page.
+
+Acceptance:
+
+Diagnostics list and run through shared registry.
+
+Task 12.15: Implement support bundle export.
+
+Acceptance:
+
+Generated bundle contains sanitized data only.
+
+Task 12.16: Implement warning system.
+
+Acceptance:
+
+Public bind, MITM, missing secrets, insecure TLS, and all-ports policy warnings appear.
+
+Task 12.17: Add Windows storage paths.
+
+Acceptance:
+
+Default config, logs, support, state, and CA directories are under %APPDATA%\Falafel\.
+
+Task 12.18: Add GUI tests.
+
+Acceptance:
+
+View model redaction and state transitions are tested.
+
+12.40 Required Unit Tests
+
+Backend tests:
+
+Status view redacts sensitive fields.
+
+Config view does not expose raw secrets.
+
+Save validates config.
+
+Start calls runtime once.
+
+Stop calls runtime once.
+
+Events are sanitized.
+
+Diagnostics results are sanitized.
+
+Support bundle excludes CA private key.
+
+Profile descriptors load.
+
+mhr_bridge form model preserves separate Google IP, front SNI, GAS Host, and script ID fields.
+
+cdn_finalizer form model preserves DialAddr, TLSServerName, HTTPAuthority, and StreamPath.
+
+Warning tests:
+
+Public bind warning.
+
+SOCKS5 public no-auth block.
+
+MITM warning.
+
+TLS verification disabled warning.
+
+Missing env var warning.
+
+All ports allowed warning.
+
+Raw secret in YAML rejection.
+
+12.41 Required Integration Tests
+
+GUI backend integration:
+
+Load default config.
+
+Validate config.
+
+Start fake runtime.
+
+Observe running status.
+
+Stop fake runtime.
+
+Observe stopped status.
+
+Run fake diagnostic.
+
+Export support bundle.
+
+Runtime integration:
+
+Start real runtime with fake profile.
+
+GUI status shows listener addresses.
+
+Open stream.
+
+GUI active stream counter increments.
+
+Close stream.
+
+GUI counter returns.
+
+mhr diagnostics integration:
+
+Run fake mhr.test-sni.
+
+Results appear in SNI pool editor.
+
+Run fake mhr.test-gas.
+
+Status shown.
+
+cdn diagnostics integration:
+
+Run fake finalizer health.
+
+Run fake stream test.
+
+TeleBridge diagnostics integration:
+
+Run fake relay health.
+
+Run fake stream echo.
+
+12.42 Security Tests
+
+GUI never shows raw auth key.
+
+GUI never shows raw Worker secret.
+
+GUI never shows raw route token.
+
+GUI never shows CA private key.
+
+GUI masks Apps Script deployment IDs.
+
+GUI does not include secrets in support bundle.
+
+GUI does not write raw secrets to config.
+
+GUI does not allow public SOCKS5 no-auth by default.
+
+GUI does not allow production insecure TLS without explicit override.
+
+GUI logs page does not show payload.
+
+12.43 UX Acceptance Tests
+
+A non-developer user can:
+
+Start the app.
+
+Choose Reality.
+
+Enter env-var names.
+
+Validate config.
+
+Start runtime.
+
+See proxy address.
+
+Stop runtime.
+
+An advanced user can:
+
+Choose mhr_bridge.
+
+Enter Google IP.
+
+Enter front SNI.
+
+Enter Apps Script Host.
+
+Enter deployment IDs.
+
+Run Test Apps Script.
+
+Run Test SNI.
+
+Start runtime.
+
+A developer can:
+
+Open raw YAML.
+
+Run diagnostics.
+
+Export support bundle.
+
+Read sanitized event JSON.
+
+No user should need to understand internal package names.
+
+12.44 Non-Goals of This Chapter
+
+Do not implement network protocols in GUI.
+
+Do not implement profile routing in GUI.
+
+Do not implement system proxy automation in MVP.
+
+Do not implement mobile UI.
+
+Do not implement browser extension.
+
+Do not implement auto-update.
+
+Do not implement cloud deployment wizard beyond static instructions.
+
+Do not expose secrets in frontend.
+
+Do not require GUI for CLI/headless operation.
+
+12.45 Review Checklist
+
+Before Chapter 13 starts:
+
+GUI controller exists.
+
+GUI starts on Windows.
+
+Dashboard shows runtime state.
+
+Start/Stop works.
+
+Config load/save works.
+
+Profile selection works.
+
+mhr_bridge fields preserve original mhr semantics.
+
+SNI pool editor exists.
+
+Diagnostics page exists.
+
+Logs page exists.
+
+Support bundle export exists.
+
+Warnings exist.
+
+Secrets are not exposed.
+
+Config stored under %APPDATA%\Falafel\.
+
+CLI still works without GUI.
+
+Existing runtime tests still pass.
+
+12.46 Chapter 12 Final Decision
+
+The Windows GUI will be a thin controller and observer over the Falafel runtime.
+
+It will preserve mhr-cfw’s practical UX: config form, Start/Stop/Test controls, live stats, log panel, SNI testing, and IP scan diagnostics.
+
+It will not implement network logic.
+
+It will not hide critical technical distinctions such as Google IP, front SNI, Apps Script Host, Deployment ID, Worker endpoint, TLS ServerName, and HTTP Authority.
+
+It will keep secrets out of frontend state and support bundles.
+
+The next chapter should define the complete testing strategy: unit tests, integration tests, fake endpoints, failure tests, soak tests, security tests, GUI tests, and final MVP acceptance gates.

@@ -1,0 +1,92 @@
+# Postchiha status in v1.1.4:
+# laptop-side runtime/envelope/fake tests are present, but server-side
+# postchi/edge/finalizer artefacts are not certified production components.
+# Treat this profile as private lab/fake-tested unless a later release adds
+# executable server-side deployment artefacts and end-to-end deployment tests.
+active_profile: postchiha
+
+base:
+  listen_host: 127.0.0.1
+  listen_port: 10810
+  public_bind_allowed: false
+  log_level: info
+  log_format: text
+  max_connections: 512
+  shutdown_grace: 10s
+  connection_idle_timeout: 90s
+
+profiles:
+  national_server:
+    base:
+      secret_env: ""
+      workers: []
+
+  reality_server:
+    base:
+      server: ""
+      port: 0
+      uuid_env: ""
+      public_key_env: ""
+      short_id_env: ""
+      sni: ""
+
+  postchiha:
+    base:
+      postchi_secret_env: FALAFEL_POSTCHI_SECRET
+      postchi_workers:
+        - name: national-primary
+          url: https://national-postchi-a.example/stream
+          health_url: https://national-postchi-a.example/health
+        - name: national-backup
+          url: https://national-postchi-b.example/stream
+          health_url: https://national-postchi-b.example/health
+      edge_workers:
+        - name: cf-primary
+          platform: cloudflare
+          edge_url: https://cf-edge.example/stream
+          role: primary
+          supports_long_stream: true
+          supports_websocket: true
+          supports_http2_streaming: true
+          max_stream_duration: unbounded
+          allow_stateful_tunnel: true
+          weight: 100
+        - name: vercel-fallback
+          platform: vercel
+          edge_url: https://vercel-edge.example/stream
+          role: fallback
+          supports_long_stream: false
+          supports_websocket: true
+          supports_http2_streaming: false
+          max_stream_duration: 20s
+          allow_stateful_tunnel: false
+          weight: 10
+      finalizer_required: true
+      finalizer_secret_env: FALAFEL_FINALIZER_SECRET
+      edge_route_id: opaque-cf-route
+      edge_hint: cf-primary
+    advanced:
+      enabled: false
+      postchi_balancing:
+        strategy: failover
+      edge_balancing:
+        strategy: failover
+      health_check:
+        enabled: true
+        interval: 30s
+        timeout: 5s
+        failure_threshold: 3
+        recovery_threshold: 2
+      retry:
+        max_attempts: 2
+        per_attempt_timeout: 10s
+      envelope:
+        outer_ttl: 30s
+        inner_ttl: 30s
+        replay_cache_size: 10000
+        allowed_clock_skew: 10s
+      stream:
+        copy_buffer_kb: 64
+        idle_timeout: 90s
+      direct_edge:
+        enabled: false

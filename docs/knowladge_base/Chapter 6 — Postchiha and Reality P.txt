@@ -1,0 +1,1267 @@
+Chapter 6 — Postchiha and Reality Profile Refactor
+6.1 Purpose of This Chapter
+
+This chapter defines how the existing postchiha and reality_server profiles must be integrated into the new profile runtime introduced in Chapter 3.
+
+The purpose is not to redesign these profiles.
+
+The purpose is to preserve their current behavior, wrap them behind the new profile.Runtime contract, and prepare them for GUI/CLI lifecycle control without damaging the working Falafel code.
+
+The key rule for this chapter is:
+
+Do not rewrite Postchiha or Reality internals during the first integration pass.
+
+Both profiles already contain valuable engineering decisions. They should be wrapped first, tested second, and only then selectively refactored if a concrete defect or integration requirement appears.
+
+6.2 Scope
+
+This chapter covers:
+
+postchiha profile runtime wrapper.
+
+reality_server profile runtime wrapper.
+
+Profile factory implementation.
+
+Profile health reporting.
+
+Config-to-runtime build flow.
+
+Secret resolution boundaries.
+
+Preservation of existing dialers.
+
+Preservation of existing tests.
+
+Profile-specific runtime status.
+
+Regression test plan.
+
+This chapter does not implement:
+
+mhr_bridge.
+
+cdn_finalizer.
+
+TeleBridge.
+
+SOCKS5-specific routing policy.
+
+GUI screens.
+
+Worker deployment automation.
+
+Reality server provisioning automation.
+
+6.3 Architectural Position
+
+After Chapter 6, the runtime shape should be:
+
+internal/app.Runtime
+        ↓
+internal/profile.Registry
+        ↓
+profile/postchiha.Runtime       profile/reality.Runtime
+        ↓                        ↓
+internal/postchiha.Dialer        internal/reality.Dialer
+        ↓                        ↓
+transport.StreamDialer           transport.StreamDialer
+        ↓                        ↓
+gateway HTTP/SOCKS ingress       gateway HTTP/SOCKS ingress
+
+The old dialers remain the data-plane objects.
+
+The new profile runtime wrappers only add:
+
+Start/stop lifecycle.
+
+Health status.
+
+Config binding.
+
+Secret resolution.
+
+Event integration.
+
+GUI-facing profile metadata.
+
+6.4 Profile Isolation Rule
+
+postchiha and reality_server must remain isolated from each other and from future profiles.
+
+The following imports should be forbidden:
+
+internal/postchiha must not import internal/reality.
+
+internal/reality must not import internal/postchiha.
+
+Neither profile should import internal/profile/mhrbridge.
+
+Neither profile should import internal/profile/cdnfinalizer.
+
+Neither profile should import GUI packages.
+
+Neither profile should import gateway packages.
+
+The dependency direction should be:
+
+internal/profile/postchiha → internal/postchiha
+internal/profile/reality   → internal/reality
+internal/app               → internal/profile
+internal/gateway           → internal/transport
+
+The gateway continues to know only about transport.StreamDialer.
+
+6.5 Postchiha Current Behavior to Preserve
+
+The Postchiha profile is not a generic proxy. It is a multi-hop profile with privacy and route separation built into the envelope model.
+
+The current Postchiha dialer has several important properties that must be preserved:
+
+It requires a Postchi worker pool.
+
+It requires both outer and inner secrets.
+
+It validates edge_route_id as an opaque route identifier.
+
+It selects an edge capability before opening the stream.
+
+It supports direct-edge mode only when the selected edge allows stateful tunnels.
+
+It uses retry attempts across Postchi workers.
+
+It applies per-attempt timeout before handing the live stream back to the gateway.
+
+It reports worker success or failure to the worker pool.
+
+It seals the target into a two-layer envelope.
+
+It sends the sealed envelope before user payload bytes.
+
+It sends the envelope as a single length-prefixed frame.
+
+It opens the stream over HTTP POST.
+
+It sets Content-Type: application/octet-stream.
+
+It sets Cache-Control: no-store.
+
+It sets profile-specific headers such as envelope version, chain, and edge route.
+
+It returns a stream object that supports Read, Write, Close, and CloseWrite.
+
+It binds the per-attempt context lifetime to stream close.
+
+None of these details should be simplified away.
+
+The Postchiha envelope model is central: visible routing metadata and hidden final target metadata are intentionally separated. The outer layer allows intermediate nodes to validate freshness and route the request without seeing the final target, while the inner payload is intended for the finalizer. This profile-specific privacy design must not be collapsed into the generic mhr_bridge or cdn_finalizer envelope model.
+
+6.6 Postchiha Runtime Wrapper
+
+The wrapper package should be:
+
+internal/profile/postchiha/
+  factory.go
+  runtime.go
+  health.go
+  descriptor.go
+
+The wrapper should depend on existing implementation packages:
+
+import (
+    corepostchiha "falafel/internal/postchiha"
+    "falafel/internal/worker"
+    "falafel/internal/secrets"
+    "falafel/internal/config"
+    "falafel/internal/transport"
+)
+
+Suggested runtime:
+
+type Runtime struct {
+    cfg    config.PostchiProfile
+    dialer *corepostchiha.Dialer
+    pool   *worker.Pool
+
+    mu      sync.RWMutex
+    started bool
+    closed  bool
+    lastErr error
+}
+
+Runtime contract:
+
+func (r *Runtime) Name() string {
+    return string(config.ProfilePostchi)
+}
+
+func (r *Runtime) Start(ctx context.Context) error {
+    r.mu.Lock()
+    defer r.mu.Unlock()
+
+    if r.closed {
+        return profile.ErrClosed
+    }
+    r.started = true
+    return nil
+}
+
+func (r *Runtime) Stop(ctx context.Context) error {
+    r.mu.Lock()
+    defer r.mu.Unlock()
+
+    r.closed = true
+
+    if closer, ok := any(r.dialer).(interface{ Close() error }); ok {
+        return closer.Close()
+    }
+    return nil
+}
+
+func (r *Runtime) Dialer() transport.StreamDialer {
+    return r.dialer
+}
+
+func (r *Runtime) Health(ctx context.Context) profile.Health {
+    r.mu.RLock()
+    defer r.mu.RUnlock()
+
+    // Initial implementation should be conservative.
+    // Later versions may include worker pool health.
+    if r.closed {
+        return profile.Health{State: profile.HealthClosed}
+    }
+    if r.lastErr != nil {
+        return profile.Health{State: profile.HealthDegraded, LastError: sanitize(r.lastErr)}
+    }
+    return profile.Health{State: profile.HealthReady}
+}
+
+Important: if internal/postchiha.Dialer currently has no Close, do not force one into the data-plane in this chapter. The wrapper may close worker pool resources if the existing pool exposes close semantics. Otherwise, shutdown remains gateway-driven.
+
+6.7 Postchiha Factory
+
+The factory should build the existing Postchiha dialer from the validated Falafel config.
+
+Suggested shape:
+
+type Factory struct{}
+
+func (Factory) Name() config.ProfileName {
+    return config.ProfilePostchi
+}
+
+func (Factory) Build(ctx context.Context, deps profile.BuildDeps) (profile.Runtime, error) {
+    cfg := deps.Config.Profiles.Postchi
+
+    outerSecret, err := secrets.LoadRequiredEnv(cfg.Base.OuterSecretEnv)
+    if err != nil {
+        return nil, fmt.Errorf("postchiha outer secret: %w", err)
+    }
+
+    innerSecret, err := secrets.LoadRequiredEnv(cfg.Base.InnerSecretEnv)
+    if err != nil {
+        return nil, fmt.Errorf("postchiha inner secret: %w", err)
+    }
+
+    pool, err := buildPostchiWorkerPool(cfg, deps)
+    if err != nil {
+        return nil, err
+    }
+
+    edges, err := buildPostchiEdges(cfg, deps)
+    if err != nil {
+        return nil, err
+    }
+
+    dialer, err := corepostchiha.New(corepostchiha.Options{
+        PostchiPool: pool,
+        Edges:       edges,
+        OuterSecret: outerSecret,
+        InnerSecret: innerSecret,
+        EdgeRouteID: cfg.Base.EdgeRouteID,
+        EdgeHint:    cfg.Base.EdgeHint,
+        Envelope:    cfg.Envelope,
+        Retry:       cfg.Advanced.Retry,
+        DirectEdge:  cfg.Advanced.DirectEdge,
+        HTTPTune:    buildHTTPTune(cfg),
+    })
+    if err != nil {
+        return nil, err
+    }
+
+    return &Runtime{
+        cfg:    cfg,
+        dialer: dialer,
+        pool:   pool,
+    }, nil
+}
+
+The exact config field names may differ depending on the current Falafel config structs. The rule is more important than the names: the factory resolves config and secrets, then calls the existing postchiha.New constructor.
+
+Do not duplicate envelope construction in the wrapper.
+
+Do not duplicate worker selection in the wrapper.
+
+Do not duplicate HTTP stream creation in the wrapper.
+
+6.8 Postchiha Health Model
+
+Initial health should be simple.
+
+Minimum fields:
+
+type PostchihaHealth struct {
+    State              profile.HealthState
+    WorkerCount        int
+    HealthyWorkers     int
+    EdgeCount          int
+    DirectEdgeEnabled  bool
+    LastError          string
+}
+
+Do not include:
+
+Raw worker URLs.
+
+Raw edge route IDs.
+
+Target hosts.
+
+Envelope contents.
+
+Secrets.
+
+Trace IDs.
+
+Later health extension can include:
+
+Worker pool score summary.
+
+Last successful worker name.
+
+Failure cooldown count.
+
+Envelope rejection count.
+
+Replay rejection count.
+
+But the first refactor should only expose what already exists cleanly.
+
+6.9 Postchiha Non-Negotiable Preservation Points
+
+The following are forbidden in Chapter 6:
+
+Replacing the two-layer envelope model.
+
+Moving final target host into outer metadata.
+
+Logging target host by default.
+
+Replacing worker pool selection with a new algorithm.
+
+Changing retry behavior.
+
+Changing per-attempt timeout semantics.
+
+Changing the length-prefixed envelope frame.
+
+Changing the HTTP POST streaming path.
+
+Changing CloseWrite behavior.
+
+Changing replay cache semantics.
+
+Changing edge_route_id from opaque handle into URL/IP/hostname.
+
+The edge_route_id must remain opaque. It must not become a disguised finalizer locator.
+
+6.10 Reality Current Behavior to Preserve
+
+The Reality profile is intentionally small and explicit.
+
+Its important behaviors:
+
+It builds an Xray Reality client config from validated config and resolved secrets.
+
+It reads secrets once during construction.
+
+It allocates an ephemeral loopback stub inbound port.
+
+It supports optional Xray balancer config.
+
+It does not run scanners.
+
+It does not substitute endpoints dynamically unless explicitly configured.
+
+It starts the Xray engine lazily on first DialStream.
+
+It uses sync.Once so concurrent first dials start the engine exactly once.
+
+It caches start failure so later dials fail consistently.
+
+It exposes ErrClosed as a typed sentinel.
+
+It allows Close before or after engine start.
+
+It closes the engine safely.
+
+It exposes diagnostic mode through Mode.
+
+This is good code. It must be wrapped, not rewritten.
+
+6.11 Reality Runtime Wrapper
+
+The wrapper package should be:
+
+internal/profile/reality/
+  factory.go
+  runtime.go
+  health.go
+  descriptor.go
+
+Suggested runtime:
+
+type Runtime struct {
+    cfg    config.RealityProfile
+    dialer *corereality.Dialer
+
+    mu      sync.RWMutex
+    started bool
+    closed  bool
+    lastErr error
+}
+
+Start behavior:
+
+For compatibility, Start should not force-start Xray in the first phase.
+
+The current dialer intentionally starts lazily on first stream. That must remain unchanged.
+
+func (r *Runtime) Start(ctx context.Context) error {
+    r.mu.Lock()
+    defer r.mu.Unlock()
+
+    if r.closed {
+        return profile.ErrClosed
+    }
+    r.started = true
+    return nil
+}
+
+Stop behavior:
+
+func (r *Runtime) Stop(ctx context.Context) error {
+    r.mu.Lock()
+    if r.closed {
+        r.mu.Unlock()
+        return nil
+    }
+    r.closed = true
+    d := r.dialer
+    r.mu.Unlock()
+
+    if d != nil {
+        return d.Close()
+    }
+    return nil
+}
+
+Dialer:
+
+func (r *Runtime) Dialer() transport.StreamDialer {
+    return r.dialer
+}
+
+Health:
+
+func (r *Runtime) Health(ctx context.Context) profile.Health {
+    r.mu.RLock()
+    closed := r.closed
+    started := r.started
+    d := r.dialer
+    r.mu.RUnlock()
+
+    if closed {
+        return profile.Health{State: profile.HealthClosed}
+    }
+    if d == nil {
+        return profile.Health{State: profile.HealthFailed, LastError: "dialer not initialized"}
+    }
+
+    mode := d.Mode()
+    switch mode {
+    case "closed":
+        return profile.Health{State: profile.HealthClosed}
+    case "uninitialised":
+        if started {
+            return profile.Health{State: profile.HealthReady, Detail: "xray lazy start pending"}
+        }
+        return profile.Health{State: profile.HealthStarting}
+    default:
+        return profile.Health{State: profile.HealthReady, Detail: mode}
+    }
+}
+
+Do not treat uninitialised as failure. It is expected before the first dial.
+
+6.12 Reality Factory
+
+Suggested factory:
+
+type Factory struct{}
+
+func (Factory) Name() config.ProfileName {
+    return config.ProfileReality
+}
+
+func (Factory) Build(ctx context.Context, deps profile.BuildDeps) (profile.Runtime, error) {
+    cfg := deps.Config.Profiles.Reality
+
+    uuid, err := secrets.LoadRequiredEnv(cfg.Base.UUIDEnv)
+    if err != nil {
+        return nil, fmt.Errorf("reality uuid: %w", err)
+    }
+
+    publicKey, err := secrets.LoadRequiredEnv(cfg.Base.PublicKeyEnv)
+    if err != nil {
+        return nil, fmt.Errorf("reality public key: %w", err)
+    }
+
+    shortID, err := secrets.LoadRequiredEnv(cfg.Base.ShortIDEnv)
+    if err != nil {
+        return nil, fmt.Errorf("reality short id: %w", err)
+    }
+
+    dialer, err := corereality.New(cfg, uuid, publicKey, shortID)
+    if err != nil {
+        return nil, err
+    }
+
+    return &Runtime{
+        cfg:    cfg,
+        dialer: dialer,
+    }, nil
+}
+
+Again, field names must follow the actual config structs. The architectural rule is fixed: load required secrets, call the existing reality.New, return a wrapper.
+
+6.13 Reality Non-Negotiable Preservation Points
+
+The following are forbidden in Chapter 6:
+
+Eager-starting Xray during profile construction.
+
+Removing lazy start.
+
+Removing sync.Once.
+
+Replacing typed ErrClosed with string matching.
+
+Changing Xray config generation.
+
+Adding scanner behavior to Reality.
+
+Adding mhr-style endpoint substitution to Reality.
+
+Adding Postchiha envelope logic to Reality.
+
+Logging raw UUID, public key, short ID, or server secrets.
+
+Changing noxray test seams.
+
+The Reality profile should remain explicit and operator-configured.
+
+6.14 Profile Descriptors
+
+Both profiles need descriptors for GUI and CLI.
+
+Postchiha descriptor:
+
+var Descriptor = profile.Descriptor{
+    Name:        config.ProfilePostchi,
+    DisplayName: "Postchiha",
+    Description: "Private multi-hop profile using Postchi workers, edge routing, sealed envelopes, and finalizer egress.",
+    Stability:   "operational",
+    Shareable:   false,
+
+    SupportsHTTPConnect: true,
+    SupportsSOCKS5:      true,
+
+    RequiresRemoteDeploy: true,
+    RequiresMITM:         false,
+}
+
+Reality descriptor:
+
+var Descriptor = profile.Descriptor{
+    Name:        config.ProfileReality,
+    DisplayName: "Reality Server",
+    Description: "Reality/Xray-based profile for explicit operator-managed endpoints.",
+    Stability:   "operational",
+    Shareable:   true,
+
+    SupportsHTTPConnect: true,
+    SupportsSOCKS5:      true,
+
+    RequiresRemoteDeploy: true,
+    RequiresMITM:         false,
+}
+
+Reality is marked shareable because the existing project already has a share-reality command and related sharing artifacts.
+
+Postchiha is not marked shareable by default because it depends on private worker/finalizer topology and envelope secrets.
+
+6.15 Integration with cmd/share-reality
+
+cmd/share-reality must remain functional.
+
+Do not move it into GUI code.
+
+The GUI may later call internal/share, but cmd/share-reality remains the canonical CLI flow for generating Reality sharing artifacts.
+
+Chapter 6 task:
+
+Make sure the new internal/profile/reality wrapper does not break internal/share or cmd/share-reality.
+
+No behavior change should be introduced.
+
+6.16 Config Validation Requirements
+
+Postchiha validation must ensure:
+
+Postchi worker pool exists.
+
+Outer secret env is configured.
+
+Inner secret env is configured.
+
+Edge route ID exists and is opaque.
+
+Finalizer host/port is not present in laptop YAML if the current policy forbids it.
+
+Envelope TTLs are positive.
+
+Replay settings are bounded.
+
+Worker endpoint definitions are valid.
+
+Direct-edge mode is allowed only with compatible edge capabilities.
+
+Reality validation must ensure:
+
+Server is configured.
+
+Port is valid.
+
+SNI is configured.
+
+UUID env is configured.
+
+Public key env is configured.
+
+Short ID env is configured.
+
+Flow is valid.
+
+Xray advanced settings are valid.
+
+Balancer endpoints are valid if enabled.
+
+No raw secrets are stored in YAML.
+
+Important: validation must happen before constructing network components.
+
+6.17 Secret Handling
+
+Both profiles must keep the existing secrets discipline.
+
+Rules:
+
+Secrets are referenced by env var names or secure storage handles.
+
+Secrets are loaded during profile build.
+
+Secrets are passed into constructors as secrets.Secret.
+
+Secrets must not be stored in events.
+
+Secrets must not be exposed in GUI status.
+
+Secrets must not be included in errors.
+
+Secrets must not be logged, even in debug mode.
+
+For Reality, resolved secrets are inserted into Xray JSON during construction. That is acceptable because the constructor boundary is explicit and the bytes do not leave that boundary afterward.
+
+For Postchiha, outer and inner secrets must remain separate.
+
+Do not reuse a single secret for both layers unless the config explicitly allows it and security review approves it. Default should be separate secrets.
+
+6.18 Event Model
+
+Postchiha events:
+
+profile.postchiha.built
+profile.postchiha.started
+profile.postchiha.stopped
+profile.postchiha.worker_selected
+profile.postchiha.worker_failure
+profile.postchiha.edge_selected
+profile.postchiha.stream_opened
+profile.postchiha.stream_failed
+
+Reality events:
+
+profile.reality.built
+profile.reality.started
+profile.reality.lazy_start_pending
+profile.reality.engine_started
+profile.reality.engine_start_failed
+profile.reality.stopped
+profile.reality.stream_opened
+profile.reality.stream_failed
+
+Fields must be sanitized.
+
+Allowed fields:
+
+Profile name.
+
+Health state.
+
+Worker count.
+
+Edge count.
+
+Error class.
+
+Mode.
+
+Denied fields:
+
+Secrets.
+
+Raw target host.
+
+Raw route token.
+
+Raw envelope.
+
+Xray JSON.
+
+Finalizer locator.
+
+6.19 Error Model
+
+Profile wrappers should map internal errors into user-safe classes.
+
+Suggested classes:
+
+const (
+    ErrProfileConfig   = "profile_config"
+    ErrProfileSecret   = "profile_secret"
+    ErrProfileBuild    = "profile_build"
+    ErrProfileClosed   = "profile_closed"
+    ErrProfileUpstream = "profile_upstream"
+    ErrProfileHealth   = "profile_health"
+)
+
+Postchiha examples:
+
+Missing outer secret → profile_secret.
+
+Invalid edge route ID → profile_config.
+
+No worker available → profile_upstream.
+
+Worker non-2xx status → profile_upstream.
+
+Envelope sealing failure → profile_build or profile_upstream, depending on timing.
+
+Reality examples:
+
+Missing UUID env → profile_secret.
+
+Invalid Xray config → profile_config.
+
+Xray start failure → profile_upstream.
+
+Dial after close → profile_closed.
+
+Do not expose raw internal error text in GUI unless debug mode is enabled.
+
+6.20 Profile Registration
+
+Chapter 6 must register the wrappers in the central profile registry.
+
+func RegisterDefaults(r *profile.Registry) error {
+    if err := r.Register(postchiha.Factory{}); err != nil {
+        return err
+    }
+    if err := r.Register(reality.Factory{}); err != nil {
+        return err
+    }
+
+    // Temporary migration profile if still needed.
+    if err := r.Register(national.Factory{}); err != nil {
+        return err
+    }
+
+    // Stubs from Chapter 4.
+    _ = r.Register(mhrbridge.StubFactory{})
+    _ = r.Register(cdnfinalizer.StubFactory{})
+
+    return nil
+}
+
+The order must be stable for help text and GUI lists.
+
+Duplicate registration must fail.
+
+Unknown profiles must fail before any network listener starts.
+
+6.21 Runtime Compatibility Adapter
+
+If the existing dialers do not need lifecycle hooks, use a generic adapter.
+
+type DialerRuntime struct {
+    name       config.ProfileName
+    descriptor profile.Descriptor
+    dialer     transport.StreamDialer
+    closer     func(context.Context) error
+    health     func(context.Context) profile.Health
+}
+
+This can reduce duplication, but only if it does not hide important profile-specific behavior.
+
+Recommended:
+
+Use explicit wrappers for Postchiha and Reality.
+
+Use generic adapter only for simple compatibility profiles.
+
+Reason: Postchiha and Reality have enough profile-specific health and lifecycle semantics to justify explicit wrappers.
+
+6.22 Migration Sequence
+
+Phase 6.1: Add profile wrapper packages.
+
+Create:
+
+internal/profile/postchiha
+internal/profile/reality
+
+No behavior change.
+
+Phase 6.2: Move build logic from old bootstrap into factories.
+
+The factories call existing constructors.
+
+Phase 6.3: Register factories.
+
+Runtime now builds Postchiha/Reality through registry.
+
+Phase 6.4: Add descriptors.
+
+GUI and CLI can list profiles.
+
+Phase 6.5: Add health.
+
+Health initially conservative.
+
+Phase 6.6: Add events.
+
+Only lifecycle events first.
+
+Phase 6.7: Run regression tests.
+
+No behavior regression accepted.
+
+6.23 Developer Tasks
+
+Task 6.1: Create internal/profile/postchiha.
+
+Files:
+
+factory.go
+runtime.go
+health.go
+descriptor.go
+
+Acceptance:
+
+Existing internal/postchiha.Dialer is used directly.
+
+Task 6.2: Create internal/profile/reality.
+
+Files:
+
+factory.go
+runtime.go
+health.go
+descriptor.go
+
+Acceptance:
+
+Existing internal/reality.Dialer is used directly.
+
+Task 6.3: Move Postchiha build logic into factory.
+
+Acceptance:
+
+No duplicate envelope logic.
+
+No duplicate stream-opening logic.
+
+No duplicate worker-pool logic unless existing bootstrap already duplicated it.
+
+Task 6.4: Move Reality build logic into factory.
+
+Acceptance:
+
+No duplicate Xray config generation.
+
+No eager Xray engine start.
+
+Task 6.5: Register both factories.
+
+Acceptance:
+
+active_profile: postchiha builds through registry.
+
+active_profile: reality_server builds through registry.
+
+Task 6.6: Add profile descriptors.
+
+Acceptance:
+
+CLI can print profile list.
+
+GUI can query profile metadata.
+
+Task 6.7: Add conservative health.
+
+Acceptance:
+
+Postchiha reports ready/degraded/closed.
+
+Reality reports lazy-start-pending/ready/closed.
+
+Task 6.8: Add lifecycle events.
+
+Acceptance:
+
+Runtime emits profile built, started, stopped, and failure events.
+
+Task 6.9: Preserve cmd/share-reality.
+
+Acceptance:
+
+Existing share-reality tests still pass.
+
+Task 6.10: Preserve existing tests.
+
+Acceptance:
+
+Existing Postchiha and Reality tests pass without behavioral change.
+
+6.24 Required Unit Tests
+
+Postchiha factory tests:
+
+Build fails without outer secret.
+
+Build fails without inner secret.
+
+Build fails with invalid edge route ID.
+
+Build succeeds with valid fake worker pool.
+
+Factory returns runtime with correct name.
+
+Runtime returns non-nil dialer.
+
+Runtime health is ready after start.
+
+Runtime stop is idempotent.
+
+Postchiha preservation tests:
+
+Envelope version unchanged.
+
+Outer envelope does not include target host.
+
+Inner payload includes target host/port.
+
+Replay cache rejects duplicate tracking ID.
+
+Length-prefixed envelope frame is still first bytes sent.
+
+HTTP headers remain compatible.
+
+CloseWrite still closes request body writer.
+
+Worker failure is reported to pool.
+
+Per-attempt timeout closes late stream.
+
+Reality factory tests:
+
+Build fails without UUID secret.
+
+Build fails without public key secret.
+
+Build fails without short ID secret.
+
+Build succeeds with noxray test seam.
+
+Factory returns runtime with correct name.
+
+Runtime start does not start Xray.
+
+First dial starts Xray exactly once.
+
+Concurrent first dials start Xray exactly once.
+
+Stop before first dial prevents later start.
+
+Stop after first dial closes engine.
+
+Dial after close returns ErrClosed.
+
+Start failure is cached.
+
+Mode() reports uninitialised before first dial.
+
+6.25 Required Integration Tests
+
+Postchiha integration tests:
+
+Runtime starts with test Postchiha config.
+
+Gateway can use Postchiha runtime dialer.
+
+Fake Postchi worker receives envelope frame.
+
+Fake edge/finalizer path receives expected inner payload.
+
+Non-2xx worker response fails stream establishment.
+
+Worker retry selects another worker when first fails.
+
+Context cancellation during pre-stream dial cleans up pipe.
+
+Reality integration tests:
+
+Runtime starts with test Reality config.
+
+Gateway can use Reality runtime dialer.
+
+Fake Xray engine receives target host and port.
+
+Runtime stop closes fake engine.
+
+Repeated start/stop does not leak goroutines.
+
+No raw secrets appear in logs.
+
+Share-reality command still works.
+
+6.26 Regression Tests That Must Not Break
+
+Existing tests that must remain valid:
+
+internal/postchiha/envelope_test.go
+
+internal/postchiha/replay_test.go
+
+internal/postchiha/dialer_test.go
+
+internal/postchiha/edge_test.go
+
+internal/postchiha/finalizer_test.go
+
+internal/reality/dialer_test.go
+
+internal/reality/engine_smoke_test.go
+
+internal/reality/stub_integration_test.go
+
+internal/xray/config_test.go
+
+internal/xray/engine_smoke_test.go
+
+cmd/share-reality/main_test.go
+
+If any of these tests fail after Chapter 6 refactor, the default assumption is that the wrapper disturbed existing behavior and must be fixed.
+
+6.27 Security Review Points
+
+Postchiha security checks:
+
+Outer and inner secrets remain separate.
+
+Outer envelope does not reveal target.
+
+Edge route ID remains opaque.
+
+Replay cache remains active.
+
+Envelope TTL remains enforced.
+
+Finalizer locator is not stored in laptop config when forbidden.
+
+Worker and edge logs do not expose target.
+
+Reality security checks:
+
+Secrets are env-based.
+
+Xray JSON is not logged.
+
+UUID/public key/short ID are not emitted in events.
+
+No scanner or endpoint substitution is introduced.
+
+No public sharing artifact contains server-side private material.
+
+Shared Reality configs are generated only through the approved sharing path.
+
+General checks:
+
+No profile becomes an open proxy by wrapper changes.
+
+No raw target host is logged by default.
+
+No profile-specific secret appears in GUI status.
+
+6.28 Operational Notes
+
+Postchiha operational status should show:
+
+Profile running.
+
+Worker pool count.
+
+Healthy worker count if available.
+
+Edge count.
+
+Direct-edge enabled/disabled.
+
+Last safe error class.
+
+Reality operational status should show:
+
+Profile running.
+
+Xray mode: uninitialised, running, closed, noxray, or error.
+
+Server label if safe.
+
+Balancer enabled/disabled.
+
+Last safe error class.
+
+Do not show full endpoint URLs in the basic GUI. Use advanced diagnostics for sanitized endpoint names.
+
+6.29 Interaction with mhr_bridge
+
+mhr_bridge authenticity remains important, but it must not contaminate this chapter.
+
+The mhr guide distinguishes local HTTP/SOCKS entry, Apps Script HTTP behavior, direct Google routing, and upstream SOCKS/Xray for raw TCP paths. It explicitly says Apps Script alone cannot carry protocols like MTProto, IMAP, SSH, or raw TCP as real tunneled streams.
+
+That lesson affects the overall architecture, but not the internal refactor of Postchiha and Reality.
+
+Postchiha remains Postchiha.
+
+Reality remains Reality.
+
+mhr_bridge will receive its own implementation chapter later.
+
+6.30 Interaction with TeleBridge
+
+TeleBridge also remains separate.
+
+The TeleBridge document defines the module as an opaque stream transport bridge, not a Telegram client or MTProto translator, and places SOCKS5, session management, carrier selection, authentication metadata, and relay egress into separate components.
+
+That architecture will be implemented in Chapter 9.
+
+Chapter 6 should not add TeleBridge session management into Postchiha or Reality.
+
+6.31 Non-Goals of This Chapter
+
+Do not redesign Postchiha.
+
+Do not redesign Reality.
+
+Do not introduce mhr_bridge code.
+
+Do not introduce cdn_finalizer code.
+
+Do not add TeleBridge sessions.
+
+Do not alter the Postchiha envelope format.
+
+Do not alter the Reality Xray config model.
+
+Do not replace the existing worker pool.
+
+Do not replace the existing Xray engine wrapper.
+
+Do not implement GUI screens.
+
+Do not change deployment artifacts.
+
+6.32 Review Checklist
+
+Before Chapter 7 starts:
+
+Postchiha builds through profile registry.
+
+Reality builds through profile registry.
+
+Both profiles expose profile.Runtime.
+
+Both profiles return existing transport.StreamDialer implementations.
+
+Postchiha envelope behavior is unchanged.
+
+Postchiha worker retry behavior is unchanged.
+
+Postchiha stream framing is unchanged.
+
+Reality lazy start is unchanged.
+
+Reality close behavior is unchanged.
+
+Reality noxray tests still work.
+
+Share-reality still works.
+
+Secrets remain env-only.
+
+Descriptors are available for GUI.
+
+Health is available and sanitized.
+
+Lifecycle events are emitted.
+
+Existing tests pass.
+
+No mhr_bridge logic has leaked into these profiles.
+
+No TeleBridge session logic has leaked into these profiles.
+
+6.33 Chapter 6 Final Decision
+
+Postchiha and Reality will be integrated into the new Falafel runtime by wrapper, not rewrite.
+
+Postchiha keeps its two-layer envelope, worker pool, edge selection, retry, and stream framing.
+
+Reality keeps its explicit Xray configuration, lazy engine startup, sync.Once behavior, typed ErrClosed, and no-scanner design.
+
+Both profiles become first-class profile.Runtime implementations while continuing to expose their existing transport.StreamDialer.
+
+The next chapter should design and implement mhr_bridge with full respect for mhr-cfw-main’s original connection model: Google IP, front SNI, Apps Script Host, deployment IDs, direct mode, Worker-assisted mode, script rotation, and the clear separation between request/response relay and real stream data-plane.

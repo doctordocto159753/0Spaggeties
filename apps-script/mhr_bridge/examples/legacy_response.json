@@ -1,0 +1,8 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json"
+  },
+  "body_base64": "eyJvayI6dHJ1ZX0",
+  "truncated": false
+}

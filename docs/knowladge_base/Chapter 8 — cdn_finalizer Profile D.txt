@@ -1,0 +1,1768 @@
+Chapter 8 — cdn_finalizer Profile Design and Implementation
+8.1 Purpose of This Chapter
+
+This chapter defines the cdn_finalizer profile.
+
+This profile implements the path:
+
+Laptop Client
+    ↓
+Configured domain/IP behind CDN
+    ↓
+CDN edge
+    ↓
+Foreign VPS finalizer
+    ↓
+Target service
+
+The cdn_finalizer profile is not a variant of mhr_bridge.
+
+It has a different trust boundary, a different endpoint model, a different remote component, and a different data-plane strategy.
+
+mhr_bridge is centered around the mhr-cfw model: Google IP, Google front SNI, Apps Script Host, deployment IDs, Worker-assisted paths, and direct Google/SNI behavior.
+
+cdn_finalizer is centered around a CDN-facing domain and a dedicated finalizer running on a VPS. It is a stream profile, not an Apps Script profile.
+
+The finalizer receives an authenticated stream request, verifies metadata, enforces destination policy, opens TCP egress to the target, and pumps bytes bidirectionally.
+
+8.2 Architectural Position
+
+The profile sits beside the other profiles:
+
+postchiha
+reality_server
+mhr_bridge
+cdn_finalizer
+
+Runtime shape:
+
+HTTP CONNECT Gateway ┐
+                     ├── transport.StreamDialer
+SOCKS5 Gateway       ┘
+                            ↓
+                  profile/cdnfinalizer.Runtime
+                            ↓
+                  cdnfinalizer.Dialer
+                            ↓
+                  CDN Edge / Domain / IP
+                            ↓
+                  VPS Finalizer
+                            ↓
+                  TCP Egress
+                            ↓
+                  Target
+
+The gateway must remain profile-neutral.
+
+All CDN/finalizer-specific logic belongs inside internal/cdnfinalizer.
+
+8.3 Why This Profile Must Be Separate
+
+The cdn_finalizer profile must remain separate from mhr_bridge for these reasons:
+
+It does not depend on Apps Script.
+
+It does not use Google fronting.
+
+It does not use Google deployment IDs.
+
+It does not use Apps Script quota behavior.
+
+It does not use mhr-cfw legacy JSON relay.
+
+It has a real remote finalizer.
+
+It is stream-oriented from the beginning.
+
+It can support opaque TCP streams more naturally than legacy Apps Script paths.
+
+It requires finalizer-side auth, replay protection, destination policy, observability, and resource controls.
+
+The threat model is also different. The provided security report explicitly treats CDN/Anycast openings and domain-fronting-style paths as sensitive and discusses granular whitelisting by FQDN, IP prefix, and port, along with signature-based inspection over CDN traffic. This makes endpoint identity, traffic shape, policy enforcement, and failover behavior first-class design concerns for this profile.
+
+8.4 Core Design Decision
+
+cdn_finalizer is a full-duplex stream profile.
+
+The local client must open a stream to the configured CDN-facing endpoint. The remote finalizer must authenticate the request, decode sealed route metadata, enforce policy, open TCP egress, and pump bytes in both directions.
+
+The finalizer must never behave as a public open proxy.
+
+The TeleBridge design gives a useful baseline: relay metadata should be verified, replay windows checked, and TCP egress should be opened only after policy is satisfied. It also states that relay/open-proxy risk must be prevented with authentication and allowlists.
+
+8.5 Non-Goals
+
+This profile does not implement Apps Script.
+
+This profile does not implement Google fronting.
+
+This profile does not implement mhr-cfw legacy JSON relay.
+
+This profile does not implement Reality/Xray.
+
+This profile does not implement Postchiha two-layer envelope.
+
+This profile does not decode MTProto.
+
+This profile does not implement UDP in the MVP.
+
+This profile does not implement QUIC in the MVP.
+
+This profile does not make Cloudflare Worker or CDN edge responsible for heavy cryptography, buffering, or session coordination.
+
+This profile does not become an open proxy.
+
+8.6 Required Components
+
+The profile requires three components.
+
+First, a local Falafel profile runtime:
+
+internal/profile/cdnfinalizer
+
+Second, a local implementation package:
+
+internal/cdnfinalizer
+
+Third, a remote finalizer service:
+
+server/cdn_finalizer
+
+The local runtime builds a transport.StreamDialer.
+
+The dialer opens a stream through the CDN endpoint.
+
+The remote finalizer handles authentication, metadata, policy, and target egress.
+
+8.7 Package Layout
+
+Recommended layout:
+
+internal/profile/cdnfinalizer/
+  factory.go
+  runtime.go
+  health.go
+  descriptor.go
+
+internal/cdnfinalizer/
+  dialer.go
+  options.go
+  endpoint.go
+  endpoint_pool.go
+  router.go
+  stream.go
+  envelope.go
+  auth.go
+  replay.go
+  policy.go
+  tls.go
+  health.go
+  diagnostics.go
+
+server/cdn_finalizer/
+  main.go
+  config.go
+  handler.go
+  stream.go
+  auth.go
+  replay.go
+  policy.go
+  egress.go
+  metrics.go
+  logging.go
+
+Do not put finalizer server logic inside the GUI, gateway, or generic transport package.
+
+8.8 Runtime Wrapper
+
+The profile runtime follows the same model as previous profiles.
+
+type Runtime struct {
+    cfg    config.CDNFinalizerProfile
+    dialer *cdnfinalizer.Dialer
+
+    mu      sync.RWMutex
+    started bool
+    closed  bool
+}
+
+Contract:
+
+func (r *Runtime) Name() string {
+    return string(config.ProfileCDNFinalizer)
+}
+
+func (r *Runtime) Start(ctx context.Context) error {
+    r.mu.Lock()
+    defer r.mu.Unlock()
+
+    if r.closed {
+        return profile.ErrClosed
+    }
+
+    if err := r.dialer.Start(ctx); err != nil {
+        return err
+    }
+
+    r.started = true
+    return nil
+}
+
+func (r *Runtime) Stop(ctx context.Context) error {
+    r.mu.Lock()
+    if r.closed {
+        r.mu.Unlock()
+        return nil
+    }
+
+    r.closed = true
+    d := r.dialer
+    r.mu.Unlock()
+
+    if d != nil {
+        return d.Close()
+    }
+
+    return nil
+}
+
+func (r *Runtime) Dialer() transport.StreamDialer {
+    return r.dialer
+}
+
+The runtime wrapper owns lifecycle. The dialer owns stream establishment. The finalizer owns remote egress.
+
+8.9 Factory
+
+The factory builds the profile from validated config.
+
+type Factory struct{}
+
+func (Factory) Name() config.ProfileName {
+    return config.ProfileCDNFinalizer
+}
+
+func (Factory) Build(ctx context.Context, deps profile.BuildDeps) (profile.Runtime, error) {
+    cfg := deps.Config.Profiles.CDNFinalizer
+
+    secret, err := secrets.LoadRequiredEnv(cfg.Base.SecretEnv)
+    if err != nil {
+        return nil, fmt.Errorf("cdn_finalizer secret: %w", err)
+    }
+
+    opts, err := cdnfinalizer.BuildOptions(cfg, secret, deps.Logger)
+    if err != nil {
+        return nil, err
+    }
+
+    dialer, err := cdnfinalizer.NewDialer(opts)
+    if err != nil {
+        return nil, err
+    }
+
+    return &Runtime{
+        cfg:    cfg,
+        dialer: dialer,
+    }, nil
+}
+
+The factory must not open network streams.
+
+It may validate endpoints and secrets.
+
+It must not log secrets.
+
+8.10 Dialer
+
+The dialer implements transport.StreamDialer.
+
+type Dialer struct {
+    pool   *EndpointPool
+    auth   *AuthCodec
+    policy *ClientPolicy
+    http   *http.Client
+
+    ctx    context.Context
+    cancel context.CancelFunc
+    wg     sync.WaitGroup
+}
+
+func (d *Dialer) DialStream(ctx context.Context, target transport.Target) (io.ReadWriteCloser, error) {
+    if err := d.policy.CheckTarget(target); err != nil {
+        return nil, err
+    }
+
+    ep, err := d.pool.Pick(ctx)
+    if err != nil {
+        return nil, ErrNoEndpointAvailable
+    }
+
+    token, err := d.auth.Seal(RouteMeta{
+        SessionID:  newSessionID(),
+        TargetHost: target.Host,
+        TargetPort: target.Port,
+        IssuedAt:   time.Now().Unix(),
+        ExpiresAt:  time.Now().Add(d.auth.TokenTTL()).Unix(),
+        NonceID:    newNonceID(),
+    })
+    if err != nil {
+        return nil, err
+    }
+
+    stream, err := d.openStream(ctx, ep, token)
+    d.pool.Report(ep, err)
+
+    return stream, err
+}
+
+The dialer returns an io.ReadWriteCloser.
+
+The existing Falafel gateway and pump remain unchanged.
+
+8.11 Endpoint Model
+
+A CDN finalizer endpoint must keep these fields separate:
+
+type Endpoint struct {
+    Name          string
+    Weight        int
+
+    DialAddr      string
+    TLSServerName string
+    HTTPAuthority string
+    StreamPath    string
+    HealthURL     string
+
+    CDNProvider   string
+    FinalizerID   string
+
+    Enabled       bool
+}
+
+These fields must not be collapsed.
+
+DialAddr is where TCP connects.
+
+TLSServerName is the SNI and certificate identity.
+
+HTTPAuthority is the HTTP Host/Authority header.
+
+StreamPath is the finalizer handler path.
+
+FinalizerID is the expected remote finalizer identity.
+
+This separation is mandatory because CDN-facing deployments often require different values for IP, SNI, Host/Authority, and application route.
+
+8.12 Endpoint Pool
+
+The profile should support more than one endpoint.
+
+type EndpointPool struct {
+    endpoints []EndpointState
+    strategy  Strategy
+    idx       atomic.Uint64
+}
+
+type EndpointState struct {
+    Endpoint      Endpoint
+    Healthy       atomic.Bool
+    Score         atomic.Int64
+    CooldownUntil atomic.Int64
+    LastError     atomic.Value
+}
+
+Strategies:
+
+failover
+weighted_round_robin
+health_aware
+parallel_first_success
+
+Default MVP strategy:
+
+health_aware
+
+Rules:
+
+Failed endpoints enter cooldown.
+
+Auth failures should not trigger blind endpoint rotation unless the failure is endpoint-specific.
+
+Network failures degrade endpoint score.
+
+Finalizer policy rejection is not an endpoint health failure.
+
+TLS verification failure is a hard endpoint failure.
+
+8.13 Stream Protocol
+
+The MVP stream protocol should use HTTP/2 POST streaming.
+
+Initial request:
+
+POST /stream HTTP/2
+Host: <http_authority>
+Content-Type: application/octet-stream
+Cache-Control: no-store
+X-Falafel-Profile: cdn_finalizer
+X-Falafel-Wire: cdn_finalizer_v1
+X-Falafel-Route: <sealed route token>
+X-Falafel-Key-ID: <key id>
+
+Request body:
+
+raw client stream bytes
+
+Response body:
+
+raw upstream response stream bytes
+
+The finalizer must read the request body and write the response body concurrently.
+
+The TeleBridge design recommends HTTP/2 POST streaming as the first carrier and emphasizes that full-duplex behavior and explicit pumping are required for correct stream lifecycle and half-close handling.
+
+8.14 Why HTTP/2 First
+
+HTTP/2 is the correct MVP carrier because:
+
+It is supported in Go.
+
+It supports concurrent request-body reads and response writes on the server side.
+
+It has flow control.
+
+It avoids custom socket protocols in the first implementation.
+
+It fits CDN/proxy infrastructure better than raw TCP.
+
+It can be tested with httptest and fake finalizers.
+
+WebSocket is the second carrier.
+
+gRPC bidirectional streaming may be added later for controlled environments.
+
+UDP/QUIC should not be part of the MVP.
+
+8.15 WebSocket Fallback
+
+WebSocket should be designed but not required in MVP.
+
+Path:
+
+GET /ws
+Upgrade: websocket
+X-Falafel-Route: <sealed route token>
+
+Use cases:
+
+CDN path does not support request body streaming reliably.
+
+HTTP/2 POST streaming fails under some intermediaries.
+
+A future GUI diagnostic needs interactive bidirectional stream test.
+
+Rules:
+
+Do not implement WebSocket before HTTP/2 tests pass.
+
+Do not use WebSocket to bypass missing auth/policy.
+
+Do not put destination metadata in query string.
+
+Route token must be header-based or negotiated inside the protected channel.
+
+8.16 Route Metadata
+
+The client seals only metadata.
+
+The payload stream remains opaque.
+
+type RouteMeta struct {
+    Version    int    `json:"v"`
+    SessionID  string `json:"sid"`
+    TargetHost string `json:"th"`
+    TargetPort int    `json:"tp"`
+
+    ClientID   string `json:"cid,omitempty"`
+    FinalizerID string `json:"fid,omitempty"`
+
+    IssuedAt   int64  `json:"iat"`
+    ExpiresAt  int64  `json:"exp"`
+    NonceID    string `json:"nonce"`
+}
+
+Rules:
+
+Metadata must be AEAD-protected.
+
+Token must expire.
+
+Nonce must be unique.
+
+Replay must be rejected.
+
+Key ID must be supported.
+
+Payload is not parsed by the finalizer except for byte pumping.
+
+This matches the design principle from TeleBridge: protect routing metadata, keep the application stream opaque, and avoid transforming protocol semantics.
+
+8.17 AuthCodec
+
+The auth codec should live in internal/cdnfinalizer/auth.go and have a corresponding server implementation.
+
+type AuthCodec interface {
+    Seal(meta RouteMeta) (token string, err error)
+    Open(token string) (RouteMeta, error)
+}
+
+Recommended implementation:
+
+AEAD with AES-256-GCM or XChaCha20-Poly1305.
+
+HKDF-derived subkeys.
+
+Key ID support.
+
+Token TTL.
+
+Nonce ID.
+
+Replay cache.
+
+Constant-time secret comparison where relevant.
+
+Do not reuse Postchiha’s two-layer envelope unless semantics match exactly. They do not. Postchiha has different privacy goals and route separation.
+
+8.18 Replay Protection
+
+Replay cache exists on the finalizer.
+
+type ReplayCache interface {
+    SeenOrStore(nonce string, expiresAt time.Time) bool
+}
+
+Rules:
+
+If nonce already exists, reject.
+
+If token expired, reject.
+
+If token not yet valid beyond skew window, reject.
+
+Cache entries must expire.
+
+Cache size must be bounded.
+
+For multi-instance finalizers, use shared storage or accept that replay protection is per-instance only.
+
+MVP may start with in-memory replay cache for single finalizer deployment.
+
+Production multi-node deployment requires Redis, database, or another shared store.
+
+8.19 Finalizer Server
+
+The finalizer is a separate service.
+
+It must run on the VPS behind the CDN-facing domain.
+
+Responsibilities:
+
+Accept HTTP/2 stream request.
+
+Validate method, path, headers.
+
+Verify auth token.
+
+Check replay cache.
+
+Check destination policy.
+
+Dial target TCP.
+
+Pump request body to target.
+
+Pump target response to HTTP response body.
+
+Track bytes and duration.
+
+Close resources on client disconnect.
+
+Expose health endpoint.
+
+Expose metrics endpoint.
+
+Log safely.
+
+It must not:
+
+Accept unauthenticated traffic.
+
+Allow arbitrary private IP egress by default.
+
+Log payload bytes.
+
+Log raw route token.
+
+Log raw target by default.
+
+Store long-lived sessions without TTL.
+
+8.20 Finalizer Handler Skeleton
+func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
+    if r.Method != http.MethodPost {
+        http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+        return
+    }
+
+    if r.URL.Path != s.cfg.StreamPath {
+        http.NotFound(w, r)
+        return
+    }
+
+    token := r.Header.Get("X-Falafel-Route")
+    if token == "" {
+        http.Error(w, "missing route", http.StatusUnauthorized)
+        return
+    }
+
+    meta, err := s.auth.Open(token)
+    if err != nil {
+        s.metrics.AuthFail.Inc()
+        http.Error(w, "unauthorized", http.StatusUnauthorized)
+        return
+    }
+
+    if s.replay.SeenOrStore(meta.NonceID, time.Unix(meta.ExpiresAt, 0)) {
+        s.metrics.ReplayReject.Inc()
+        http.Error(w, "replay", http.StatusUnauthorized)
+        return
+    }
+
+    target := net.JoinHostPort(meta.TargetHost, strconv.Itoa(meta.TargetPort))
+    if err := s.policy.Check(meta.TargetHost, meta.TargetPort); err != nil {
+        s.metrics.PolicyReject.Inc()
+        http.Error(w, "forbidden", http.StatusForbidden)
+        return
+    }
+
+    upstream, err := s.dialer.DialContext(r.Context(), "tcp", target)
+    if err != nil {
+        s.metrics.EgressFail.Inc()
+        http.Error(w, "bad gateway", http.StatusBadGateway)
+        return
+    }
+    defer upstream.Close()
+
+    w.Header().Set("Content-Type", "application/octet-stream")
+    w.Header().Set("Cache-Control", "no-store")
+    w.WriteHeader(http.StatusOK)
+
+    s.pump(r.Context(), r.Body, w, upstream)
+}
+
+The actual pump implementation must handle concurrent copy and half-close semantics. The skeleton only shows ownership.
+
+8.21 Finalizer Pump
+
+The finalizer needs explicit duplex pumping.
+
+Direction A:
+
+HTTP request body → target TCP connection
+
+Direction B:
+
+target TCP connection → HTTP response writer
+
+Rules:
+
+Run both directions concurrently.
+
+Use bounded buffers.
+
+Use sync.Pool only for byte buffers.
+
+Do not put route metadata or secrets in sync.Pool.
+
+Support half-close where possible.
+
+Flush response writer after writes if supported.
+
+Cancel both directions on fatal error.
+
+Classify errors.
+
+Track bytes up/down.
+
+The TeleBridge design specifically calls out the need for explicit duplex pumping, close propagation, error classification, and byte counters.
+
+8.22 Destination Policy
+
+Destination policy is mandatory.
+
+Default policy:
+
+Deny private ranges.
+
+Deny loopback.
+
+Deny link-local.
+
+Deny multicast.
+
+Allow only configured ports.
+
+Optionally allow only configured domains or suffixes.
+
+Optionally allow Telegram DC ranges for TeleBridge-like use.
+
+type Policy struct {
+    AllowPorts        []int
+    AllowDomains      []string
+    AllowCIDRs        []string
+    DenyPrivateRanges bool
+    DenyLoopback      bool
+    DenyLinkLocal     bool
+    DenyMulticast     bool
+}
+
+The finalizer must enforce policy even if the client already checked it.
+
+Client-side policy is usability.
+
+Server-side policy is security.
+
+8.23 Open Proxy Prevention
+
+This is a hard rule.
+
+The finalizer must reject:
+
+Missing token.
+
+Invalid token.
+
+Expired token.
+
+Replay token.
+
+Unknown key ID.
+
+Disallowed target.
+
+Private target by default.
+
+Loopback target by default.
+
+Unsupported port.
+
+Malformed host.
+
+The finalizer must not provide a mode where auth is disabled in production.
+
+Development no-auth mode may exist only behind build tag or explicit dev_mode: true, and must fail if the bind address is public.
+
+The TeleBridge document names open-proxy prevention as a core security requirement and states that relays without auth and allowlist will eventually be abused.
+
+8.24 TLS Strategy
+
+The client may connect by:
+
+Domain.
+
+Specific IP with SNI.
+
+CDN edge IP with configured Host/Authority.
+
+Configuration must keep these values separate.
+
+TLS verification must be enabled by default.
+
+If connecting to IP while using domain SNI, set tls.Config.ServerName to TLSServerName.
+
+Do not set InsecureSkipVerify in production.
+
+If certificate verification cannot work through the chosen path, use one of:
+
+Correct SNI.
+
+Certificate pinning.
+
+SPKI pinning.
+
+Custom verifier.
+
+Explicit development-only insecure mode.
+
+The TeleBridge document explicitly identifies unchecked InsecureSkipVerify as unacceptable for production and recommends real verification, pinning, or a safe custom verifier.
+
+8.25 CDN Edge Role
+
+The CDN edge should be treated as a transport intermediary.
+
+It should not hold secrets.
+
+It should not decrypt route metadata beyond TLS termination rules of the provider.
+
+It should not perform destination policy.
+
+It should not coordinate sessions.
+
+It should not perform heavy cryptography.
+
+If an edge Worker exists in front of the finalizer, it should remain thin.
+
+The TeleBridge design gives the same rule for Worker/edge integration: Workers can pass streams, but should not perform heavy crypto, compression, large buffering, or long-lived session coordination.
+
+8.26 Optional Edge Worker
+
+If a Worker is used before the VPS finalizer:
+
+Allowed responsibilities:
+
+Basic health response.
+
+Header normalization.
+
+Forwarding stream to finalizer.
+
+Adding static routing to finalizer origin.
+
+Rejecting obviously invalid method/path.
+
+Disallowed responsibilities:
+
+Decrypting route metadata.
+
+Long-lived session maps.
+
+Per-packet encryption.
+
+Compression.
+
+Large buffering.
+
+Destination policy.
+
+Replay cache, unless backed by Durable Object or shared storage.
+
+Default architecture should not require an edge Worker.
+
+8.27 Endpoint Health
+
+Health endpoint:
+
+GET /health
+
+Response:
+
+{
+  "ok": true,
+  "finalizer_id": "finalizer-prod-1",
+  "version": "1.0.0",
+  "active_sessions": 12,
+  "uptime_seconds": 3600
+}
+
+Do not expose:
+
+Secrets.
+
+Route tokens.
+
+Target hosts.
+
+Client IP list.
+
+Detailed internal errors.
+
+Client-side health logic:
+
+Healthy response improves endpoint score.
+
+Timeout degrades endpoint score.
+
+TLS failure hard-degrades endpoint.
+
+Auth failure is configuration error, not normal health failure.
+
+Finalizer overload may return 503 with retry-after.
+
+8.28 Backpressure and Resource Limits
+
+Finalizer config must include resource limits.
+
+server:
+  max_concurrent_sessions: 1024
+  max_session_duration: 15m
+  idle_timeout: 3m
+  dial_timeout: 8s
+  write_timeout: 30s
+  read_buffer_size: 32768
+  write_buffer_size: 32768
+
+Rules:
+
+Reject new sessions when over limit.
+
+Close idle sessions.
+
+Limit per-session lifetime.
+
+Track active sessions.
+
+Use bounded buffers.
+
+Do not buffer entire request or response.
+
+Do not read ahead without backpressure.
+
+8.29 Connection Lifecycle
+
+Session states:
+
+opening
+authenticating
+policy_check
+dialing_target
+active
+draining
+closed
+failed
+
+The finalizer must track these states.
+
+Minimum session struct:
+
+type Session struct {
+    ID          string
+    TargetPort int
+    StartedAt   time.Time
+    State       atomic.Value
+    BytesUp     atomic.Uint64
+    BytesDown   atomic.Uint64
+    EndpointID  string
+}
+
+Avoid storing raw target host unless debug mode explicitly permits sanitized/hashing behavior.
+
+8.30 Error Model
+
+Client-side errors:
+
+var (
+    ErrNoEndpointAvailable = errors.New("cdn_finalizer: no endpoint available")
+    ErrEndpointUnhealthy   = errors.New("cdn_finalizer: endpoint unhealthy")
+    ErrAuthSealFailed      = errors.New("cdn_finalizer: route seal failed")
+    ErrPolicyDenied        = errors.New("cdn_finalizer: policy denied")
+    ErrStreamRejected      = errors.New("cdn_finalizer: stream rejected")
+    ErrFinalizerUnavailable = errors.New("cdn_finalizer: finalizer unavailable")
+)
+
+Server-side error classes:
+
+auth_failed
+replay_rejected
+policy_denied
+target_dial_failed
+client_closed
+target_closed
+idle_timeout
+session_limit
+internal
+
+Return generic HTTP status to clients.
+
+Log sanitized error class internally.
+
+8.31 HTTP Status Mapping
+
+Finalizer response mapping:
+
+200 OK                    stream accepted
+400 Bad Request            malformed request
+401 Unauthorized           missing/invalid token
+403 Forbidden              policy denied
+404 Not Found              wrong path
+405 Method Not Allowed     wrong method
+409 Conflict               replay detected
+429 Too Many Requests      session limit
+502 Bad Gateway            target dial failed
+503 Service Unavailable    finalizer overloaded/unhealthy
+
+Do not return detailed policy or target info in response body.
+
+8.32 Client Stream Open Flow
+1. Gateway accepts local CONNECT/SOCKS5 stream.
+2. Gateway calls cdn_finalizer DialStream(target).
+3. Client-side policy checks target.
+4. Endpoint pool selects CDN endpoint.
+5. AuthCodec seals route metadata.
+6. HTTP/2 POST /stream is opened.
+7. Finalizer verifies route token.
+8. Finalizer checks replay.
+9. Finalizer checks destination policy.
+10. Finalizer dials target TCP.
+11. Finalizer returns 200.
+12. DialStream returns io.ReadWriteCloser to gateway.
+13. Existing Falafel Pump moves bytes.
+
+Important rule:
+
+DialStream must not return success before finalizer accepts the stream.
+
+This matches the gateway rule from Chapter 5.
+
+8.33 Finalizer Deployment Modes
+
+Supported deployment modes:
+
+Single VPS finalizer.
+
+Multiple VPS finalizers behind CDN.
+
+Multiple CDN endpoints pointing to the same finalizer.
+
+Multiple CDN endpoints pointing to different finalizers.
+
+MVP:
+
+Single VPS finalizer behind one CDN domain.
+
+Next phase:
+
+Multiple endpoints with health-aware failover.
+
+Production phase:
+
+Shared replay cache if multiple finalizers accept the same key.
+
+8.34 Configuration Example
+version: 1
+active_profile: cdn_finalizer
+
+base:
+  listen_host: 127.0.0.1
+  listen_port: 8085
+  public_bind_allowed: false
+  http_connect:
+    enabled: true
+    host: 127.0.0.1
+    port: 8085
+  socks5:
+    enabled: true
+    host: 127.0.0.1
+    port: 8086
+    auth_enabled: false
+  log_level: info
+  log_format: text
+  max_connections: 512
+  shutdown_grace: 15s
+  connection_idle_timeout: 180s
+
+profiles:
+  cdn_finalizer:
+    base:
+      secret_env: FALAFEL_CDN_FINALIZER_SECRET
+      finalizer_id: finalizer-prod-1
+      endpoints:
+        - name: cdn-primary
+          cdn_provider: iran-cdn
+          weight: 100
+          dial_addr: "203.0.113.10:443"
+          tls_server_name: "front.example.ir"
+          http_authority: "front.example.ir"
+          stream_path: "/stream"
+          health_url: "https://front.example.ir/health"
+    advanced:
+      enabled: true
+      pool:
+        strategy: health_aware
+      stream:
+        carrier: h2_post
+        persistent_channel: false
+        idle_timeout: 180s
+        max_session_duration: 900s
+      auth:
+        key_id: k1
+        token_ttl: 30s
+      replay:
+        enabled: true
+        window: 120s
+        max_entries: 10000
+      policy:
+        allowed_ports: [443, 80, 5222]
+        deny_private_ip: true
+        deny_loopback: true
+        deny_link_local: true
+        hide_target_in_logs: true
+8.35 Finalizer Server Config Example
+server:
+  listen: "127.0.0.1:8080"
+  public_url: "https://front.example.ir"
+  finalizer_id: "finalizer-prod-1"
+  stream_path: "/stream"
+  health_path: "/health"
+  metrics_path: "/metrics"
+
+auth:
+  key_id: "k1"
+  key_env: "FALAFEL_CDN_FINALIZER_SECRET"
+  token_ttl: "30s"
+  clock_skew: "10s"
+
+replay:
+  enabled: true
+  backend: memory
+  window: "120s"
+  max_entries: 100000
+
+policy:
+  allow_ports: [80, 443, 5222]
+  deny_private_ranges: true
+  deny_loopback: true
+  deny_link_local: true
+  deny_multicast: true
+
+limits:
+  max_concurrent_sessions: 1024
+  idle_timeout: "180s"
+  max_session_duration: "900s"
+  dial_timeout: "8s"
+
+logging:
+  level: info
+  hide_target: true
+
+metrics:
+  enabled: true
+8.36 Diagnostics
+
+Required diagnostics:
+
+test-finalizer-health
+
+test-finalizer-auth
+
+test-finalizer-stream
+
+test-finalizer-policy
+
+show-finalizer-endpoints
+
+show-finalizer-sessions
+
+These diagnostics should be callable from CLI and later GUI.
+
+test-finalizer-stream should use a fake target or configured echo endpoint.
+
+Do not test by connecting to arbitrary public targets.
+
+8.37 Observability
+
+Client metrics:
+
+cdn_finalizer_stream_open_total
+cdn_finalizer_stream_fail_total
+cdn_finalizer_endpoint_pick_total
+cdn_finalizer_endpoint_fail_total
+cdn_finalizer_bytes_up_total
+cdn_finalizer_bytes_down_total
+cdn_finalizer_auth_seal_fail_total
+cdn_finalizer_policy_denied_total
+
+Server metrics:
+
+active_sessions
+session_open_total
+session_fail_total
+auth_fail_total
+replay_reject_total
+policy_reject_total
+egress_fail_total
+bytes_up_total
+bytes_down_total
+idle_timeout_total
+session_duration_seconds
+target_dial_latency_ms
+
+The TeleBridge design also lists active sessions, open/fail counts, byte counters, carrier open latency, egress failures, auth failures, replay rejections, and idle timeout metrics as minimum observability requirements.
+
+8.38 Logging Rules
+
+Allowed log fields:
+
+Session ID.
+
+Endpoint name.
+
+Finalizer ID.
+
+Port.
+
+Error class.
+
+Duration.
+
+Byte counts.
+
+Sanitized health status.
+
+Denied log fields:
+
+Raw token.
+
+Raw secret.
+
+Payload bytes.
+
+Full target host by default.
+
+Raw client IP unless explicitly enabled for local debug.
+
+Private key material.
+
+GUI status should show only sanitized summary.
+
+8.39 Interaction with mhr_bridge
+
+cdn_finalizer must not import internal/mhrbridge.
+
+mhr_bridge must not import internal/cdnfinalizer.
+
+Shared code may live in:
+
+internal/auth
+internal/endpoint
+internal/transport
+internal/observability
+
+But only if semantics are genuinely shared.
+
+Do not reuse mhr_bridge route tokens if the trust boundary differs.
+
+Do not reuse Postchiha envelope if the privacy model differs.
+
+8.40 Interaction with TeleBridge
+
+TeleBridge may later use cdn_finalizer as a carrier or remote egress pattern, but Chapter 8 must keep cdn_finalizer independent.
+
+The design overlap is intentional:
+
+Both need stream carrier.
+
+Both need route metadata auth.
+
+Both need replay protection.
+
+Both need TCP egress.
+
+Both need no-open-proxy policy.
+
+But TeleBridge has Telegram-specific session goals. cdn_finalizer is a general finalizer profile.
+
+The TeleBridge document recommends separating SessionManager, Carrier, AuthCodec, EndpointProvider, and Relay Egress rather than mixing everything into one engine. That decomposition should guide shared abstractions, but not collapse modules prematurely.
+
+8.41 Implementation Phases
+Phase 8.1 — Profile Skeleton
+
+Create internal/profile/cdnfinalizer.
+
+Register profile.
+
+Expose descriptor.
+
+Return “not configured” if endpoints are absent.
+
+Phase 8.2 — Client Options and Config Binding
+
+Map Chapter 4 config to cdnfinalizer.Options.
+
+Validate endpoint fields.
+
+Load secret.
+
+Reject unsafe config.
+
+Phase 8.3 — AuthCodec and Route Token
+
+Implement sealed route metadata.
+
+Add TTL.
+
+Add key ID.
+
+Add nonce.
+
+Add tests.
+
+Phase 8.4 — Endpoint Pool
+
+Implement static and health-aware endpoint pool.
+
+Add cooldown.
+
+Add endpoint health.
+
+Phase 8.5 — Client HTTP/2 Stream
+
+Open HTTP/2 POST stream.
+
+Return io.ReadWriteCloser.
+
+Integrate with Falafel pump.
+
+Test with fake finalizer.
+
+Phase 8.6 — Finalizer Server MVP
+
+Implement /stream.
+
+Implement /health.
+
+Implement auth verification.
+
+Implement replay cache.
+
+Implement policy.
+
+Implement TCP egress.
+
+Implement duplex pump.
+
+Phase 8.7 — Observability
+
+Add metrics.
+
+Add structured logs.
+
+Add sanitized events.
+
+Add diagnostics.
+
+Phase 8.8 — WebSocket Fallback
+
+Add only after HTTP/2 carrier passes integration and soak tests.
+
+8.42 Developer Tasks
+
+Task 8.1: Create internal/profile/cdnfinalizer.
+
+Acceptance:
+
+Profile registers as cdn_finalizer.
+
+Descriptor appears in CLI/GUI profile list.
+
+Task 8.2: Create internal/cdnfinalizer.Options.
+
+Acceptance:
+
+All config fields map into validated runtime options.
+
+Task 8.3: Implement secret loading.
+
+Acceptance:
+
+secret_env is required.
+
+Raw secret in YAML is rejected.
+
+Task 8.4: Implement endpoint model.
+
+Acceptance:
+
+dial_addr, tls_server_name, http_authority, and stream_path remain separate.
+
+Task 8.5: Implement endpoint pool.
+
+Acceptance:
+
+Health-aware selection works.
+
+Cooldown works.
+
+Disabled endpoints are skipped.
+
+Task 8.6: Implement client AuthCodec.
+
+Acceptance:
+
+Token includes session ID, target, port, issue time, expiry, nonce, and finalizer ID.
+
+Task 8.7: Implement client HTTP/2 stream open.
+
+Acceptance:
+
+Fake finalizer receives route header and byte stream.
+
+Task 8.8: Implement server/cdn_finalizer.
+
+Acceptance:
+
+Server starts with config.
+
+/health returns safe status.
+
+/stream requires auth.
+
+Task 8.9: Implement finalizer auth verification.
+
+Acceptance:
+
+Missing, invalid, expired, replayed, and wrong-key tokens are rejected.
+
+Task 8.10: Implement finalizer policy.
+
+Acceptance:
+
+Private IP, loopback, unsupported port, and malformed host are rejected.
+
+Task 8.11: Implement finalizer TCP egress.
+
+Acceptance:
+
+Fake target receives bytes and sends response.
+
+Task 8.12: Implement finalizer duplex pump.
+
+Acceptance:
+
+Bytes flow both directions.
+
+Half-close behavior is tested.
+
+Task 8.13: Implement metrics and logs.
+
+Acceptance:
+
+No secret, token, or payload appears in logs.
+
+Task 8.14: Implement diagnostics.
+
+Acceptance:
+
+CLI can run health/auth/stream/policy tests.
+
+Task 8.15: Add deployment artifacts.
+
+Acceptance:
+
+server/cdn_finalizer can be deployed with systemd or Docker.
+
+8.43 Required Unit Tests
+
+Config tests:
+
+Load valid cdn_finalizer.yaml.
+
+Reject missing endpoint.
+
+Reject missing secret_env.
+
+Reject missing tls_server_name.
+
+Reject missing http_authority.
+
+Reject missing stream_path.
+
+Reject raw secret.
+
+Reject public bind without opt-in.
+
+Endpoint pool tests:
+
+Single endpoint selected.
+
+Disabled endpoint skipped.
+
+Weighted round-robin works.
+
+Health failure degrades endpoint.
+
+Cooldown excludes endpoint.
+
+All endpoints unavailable returns error.
+
+Auth tests:
+
+Valid token opens.
+
+Expired token rejects.
+
+Future token beyond skew rejects.
+
+Replay token rejects.
+
+Wrong key rejects.
+
+Unknown key ID rejects.
+
+Tampered token rejects.
+
+Policy tests:
+
+Allowed port passes.
+
+Disallowed port rejects.
+
+Private IP rejects.
+
+Loopback rejects.
+
+Link-local rejects.
+
+Malformed host rejects.
+
+Allowed domain suffix passes if configured.
+
+8.44 Required Integration Tests
+
+Client/finalizer fake stream:
+
+Gateway HTTP CONNECT → cdn_finalizer → fake finalizer → fake target.
+
+Gateway SOCKS5 → cdn_finalizer → fake finalizer → fake target.
+
+Client sends bytes and receives echo.
+
+Target closes first.
+
+Client closes first.
+
+Finalizer rejects invalid token.
+
+Finalizer rejects replay token.
+
+Finalizer rejects private IP target.
+
+Endpoint failover:
+
+Endpoint A fails health.
+
+Endpoint B selected.
+
+Endpoint A returns after cooldown.
+
+HTTP/2 stream tests:
+
+Request body and response body operate concurrently.
+
+Large stream does not buffer entire payload.
+
+Idle timeout closes stream.
+
+Max session duration closes stream.
+
+Shutdown drains active session.
+
+8.45 Soak Tests
+
+Run:
+
+30 concurrent streams for 30 minutes.
+
+100 concurrent streams for 15 minutes.
+
+Mixed small and medium payloads.
+
+Random client disconnects.
+
+Random target disconnects.
+
+Finalizer restart during active connections.
+
+Endpoint failover during active connections.
+
+Measure:
+
+Goroutine count.
+
+Memory usage.
+
+Active sessions.
+
+Bytes up/down.
+
+Error classes.
+
+No unbounded memory growth.
+
+No zombie sessions.
+
+No leaked goroutines.
+
+8.46 Security Tests
+
+No-auth request rejected.
+
+Malformed token rejected.
+
+Replay token rejected.
+
+Expired token rejected.
+
+Private target rejected.
+
+Loopback target rejected.
+
+Disallowed port rejected.
+
+Raw route token absent from logs.
+
+Secret absent from logs.
+
+Payload absent from logs.
+
+Target hidden when hide_target_in_logs is true.
+
+TLS verification enabled by default.
+
+Insecure TLS mode unavailable unless explicit dev mode.
+
+Finalizer does not accept arbitrary CONNECT-like requests.
+
+8.47 Deployment Artifacts
+
+Required artifacts:
+
+server/cdn_finalizer/Dockerfile
+server/cdn_finalizer/docker-compose.yml
+server/cdn_finalizer/systemd/falafel-cdn-finalizer.service
+server/cdn_finalizer/config.example.yaml
+server/cdn_finalizer/README.md
+
+Systemd service requirements:
+
+Non-root user.
+
+Restart on failure.
+
+Environment file for secret.
+
+Read-only filesystem where possible.
+
+No raw secret in command line.
+
+Docker requirements:
+
+Non-root user.
+
+Healthcheck.
+
+Secret via environment or secret mount.
+
+No privileged mode.
+
+Resource limits documented.
+
+8.48 Operational Runbook
+
+The runbook must include:
+
+How to deploy finalizer.
+
+How to set secret.
+
+How to configure CDN domain.
+
+How to configure client endpoint.
+
+How to run health test.
+
+How to run stream test.
+
+How to rotate key.
+
+How to drain sessions.
+
+How to read metrics.
+
+How to interpret auth failures.
+
+How to interpret replay failures.
+
+How to interpret target policy failures.
+
+How to recover from endpoint outage.
+
+8.49 Non-Goals of This Chapter
+
+Do not implement TeleBridge.
+
+Do not implement mhr_bridge changes.
+
+Do not implement Postchiha changes.
+
+Do not add UDP.
+
+Do not add QUIC.
+
+Do not add generalized VPN/TUN.
+
+Do not make edge Worker stateful.
+
+Do not disable auth for production.
+
+Do not log raw targets by default.
+
+Do not use Apps Script.
+
+8.50 Review Checklist
+
+Before Chapter 9 starts:
+
+cdn_finalizer is registered.
+
+Config validates.
+
+Endpoint model separates dial address, TLS SNI, HTTP authority, and path.
+
+Client route token works.
+
+Finalizer verifies token.
+
+Replay protection works.
+
+Destination policy works.
+
+HTTP/2 stream works with fake finalizer.
+
+Finalizer pumps bytes bidirectionally.
+
+Gateway HTTP CONNECT path works.
+
+Gateway SOCKS5 path works.
+
+Logs are sanitized.
+
+Metrics exist.
+
+Health endpoint exists.
+
+No open proxy behavior exists.
+
+Existing Falafel tests still pass.
+
+mhr_bridge remains separate.
+
+Postchiha and Reality remain unchanged.
+
+8.51 Chapter 8 Final Decision
+
+cdn_finalizer is a separate Falafel-native stream profile.
+
+It implements the path:
+
+Client → CDN-facing endpoint → VPS finalizer → target
+
+It does not use Apps Script.
+
+It does not merge with mhr_bridge.
+
+It requires route authentication, replay protection, destination policy, health checks, observability, and bounded resource management.
+
+The local client returns an io.ReadWriteCloser to the existing Falafel gateway, preserving the current transport.StreamDialer and transport.Pump architecture.
+
+The next chapter should define the TeleBridge module and Telegram opaque stream path, using the lessons from cdn_finalizer but keeping TeleBridge as an independent stream-oriented subsystem.

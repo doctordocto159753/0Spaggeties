@@ -1,0 +1,1563 @@
+Chapter 10 — Authentication, Envelope, Replay Protection, and Policy
+10.1 Purpose of This Chapter
+
+This chapter defines the shared security layer for the unified Falafel-based product.
+
+The system now has several stream-capable or relay-capable modules:
+
+postchiha
+
+mhr_bridge
+
+cdn_finalizer
+
+telebridge
+
+Each module needs authentication, metadata protection, replay protection, and destination policy. However, these modules do not all share the same trust boundary. Therefore, Chapter 10 does not force one universal token format onto every profile.
+
+The goal is to create shared primitives, not shared semantics.
+
+The correct design is:
+
+Shared crypto primitives.
+Shared keyring structure.
+Shared replay cache interface.
+Shared policy engine.
+Shared redaction utilities.
+Profile-specific envelope semantics.
+
+This preserves the existing Postchiha design, preserves the mhr-cfw auth_key model, and still gives cdn_finalizer and TeleBridge a serious production-grade auth and policy layer.
+
+10.2 Core Decision
+
+The project will use a shared security toolkit under:
+
+internal/auth
+internal/policy
+internal/redact
+
+But each profile keeps its own envelope contract.
+
+This distinction is mandatory.
+
+postchiha has a two-layer privacy envelope.
+
+mhr_bridge has Apps Script auth, Worker auth, bootstrap tickets, and optional stream envelopes.
+
+cdn_finalizer has a route token for finalizer egress.
+
+telebridge has a route token for opaque stream relay.
+
+The TeleBridge design explicitly recommends protecting routing metadata with AEAD, including target host, target port, session ID, timestamp, client ID, expiry, and nonce, while keeping the payload opaque. It also notes that timestamp alone is not production-grade and requires ExpiresAt plus replay cache.
+
+That pattern becomes the baseline for new stream profiles, but not a reason to destroy Postchiha’s existing two-layer semantics.
+
+10.3 Security Boundary Map
+
+The system has these security boundaries:
+
+Local app → Local gateway
+Local gateway → Profile runtime
+Profile runtime → Worker / Apps Script / CDN / Relay
+Worker / Relay / Finalizer → Target
+
+Each boundary has different controls.
+
+Local app to gateway:
+
+Optional SOCKS5 auth.
+
+Loopback bind by default.
+
+Public bind explicitly gated.
+
+No remote route token required.
+
+Gateway to profile runtime:
+
+In-process trust.
+
+No cryptographic token required.
+
+Profile runtime to remote component:
+
+Auth required.
+
+Route metadata protected where target metadata crosses a remote boundary.
+
+Replay protection required for stream-capable remote components.
+
+Remote component to target:
+
+Destination policy required.
+
+Open-proxy prevention required.
+
+No unauthenticated egress.
+
+10.4 What Must Be Protected
+
+The following data must be protected when sent to a remote relay, Worker, finalizer, or TeleBridge relay:
+
+Target host.
+
+Target port.
+
+Session ID.
+
+Client ID, if used.
+
+Issued-at time.
+
+Expiry time.
+
+Nonce.
+
+Mode or route class.
+
+Finalizer/relay audience.
+
+Key ID.
+
+The following must not be logged:
+
+Raw route token.
+
+Raw secret.
+
+Raw auth key.
+
+Raw payload.
+
+Private key material.
+
+Raw target host by default.
+
+Full Apps Script deployment ID.
+
+The mhr guide explicitly uses an auth_key and script_id model, and it also documents masking sensitive identifiers in logs. That behavior must be preserved rather than replaced with a generic token vocabulary.
+
+10.5 Shared Package Layout
+
+Create:
+
+internal/auth/
+  keyring.go
+  key.go
+  codec.go
+  aead.go
+  hkdf.go
+  token.go
+  nonce.go
+  clock.go
+  errors.go
+  replay.go
+  memory_replay.go
+  redis_replay.go
+  test_vectors.go
+
+internal/policy/
+  target.go
+  ports.go
+  cidr.go
+  domains.go
+  private_ranges.go
+  resolver.go
+  errors.go
+
+internal/redact/
+  secret.go
+  token.go
+  target.go
+  script_id.go
+  endpoint.go
+
+Do not move Postchiha envelope implementation here unless it is truly generic. Postchiha may use internal/auth primitives later, but its envelope semantics remain profile-owned.
+
+10.6 AuthCodec Interface
+
+The shared low-level interface:
+
+type AuthCodec[M any] interface {
+    Seal(meta M) (token string, err error)
+    Open(token string) (M, error)
+}
+
+For route metadata:
+
+type RouteCodec interface {
+    SealRoute(meta RouteMeta) (string, error)
+    OpenRoute(token string) (RouteMeta, error)
+}
+
+Generic route metadata:
+
+type RouteMeta struct {
+    Version   int    `json:"v"`
+    Purpose   string `json:"pur"`
+    Audience  string `json:"aud"`
+
+    SessionID string `json:"sid"`
+    ClientID  string `json:"cid,omitempty"`
+
+    TargetHost string `json:"th,omitempty"`
+    TargetPort int    `json:"tp,omitempty"`
+
+    IssuedAt  int64  `json:"iat"`
+    ExpiresAt int64  `json:"exp"`
+    NonceID   string `json:"nonce"`
+    KeyID     string `json:"kid"`
+
+    Profile string `json:"profile"`
+    Mode    string `json:"mode,omitempty"`
+}
+
+Purpose prevents token reuse across contexts.
+
+Example purposes:
+
+mhr_worker_bootstrap
+mhr_worker_stream
+cdn_finalizer_stream
+telebridge_stream
+postchiha_outer
+postchiha_inner
+
+A token minted for cdn_finalizer_stream must not be valid for telebridge_stream.
+
+10.7 Keyring
+
+The system needs key rotation from the beginning.
+
+type Keyring struct {
+    activeKeyID string
+    keys        map[string]Key
+}
+
+type Key struct {
+    ID        string
+    Material  []byte
+    NotBefore time.Time
+    NotAfter  time.Time
+    Usage     []string
+}
+
+Rules:
+
+Every sealed token includes kid.
+
+Open accepts current and previous keys if still valid.
+
+Seal uses only the active key.
+
+Keys have usage restrictions.
+
+A key for mhr_worker_bootstrap must not be silently reused for cdn_finalizer_stream.
+
+Raw keys must not be logged.
+
+Raw keys must not be stored in config YAML.
+
+Secrets are loaded through env vars or secure storage handles.
+
+10.8 Key Derivation
+
+Use HKDF to derive context-specific subkeys.
+
+Input:
+
+Master secret.
+
+Profile name.
+
+Purpose.
+
+Key ID.
+
+Optional deployment/finalizer ID.
+
+Example:
+
+func DeriveAEADKey(master []byte, profile, purpose, keyID string) ([]byte, error)
+
+HKDF info string:
+
+falafel/<profile>/<purpose>/<keyID>/v1
+
+Examples:
+
+falafel/mhr_bridge/mhr_worker_stream/k1/v1
+falafel/cdn_finalizer/cdn_finalizer_stream/k1/v1
+falafel/telebridge/telebridge_stream/k1/v1
+
+This avoids cross-protocol key reuse even if the operator accidentally points two profiles to the same env var.
+
+10.9 AEAD Choice
+
+Supported AEAD algorithms:
+
+AES-256-GCM
+XChaCha20-Poly1305
+
+Default:
+
+AES-256-GCM
+
+Reason:
+
+Go supports it well.
+
+Hardware acceleration is common.
+
+Existing prototype code already uses AES-GCM.
+
+The Big Worm ZeroTrustCrypto prototype uses AES-GCM, a 12-byte nonce, and single-allocation sealing. This is useful as an optimization idea, but it lacks production fields such as expiry, key ID, and replay cache.
+
+The TeleBridge design also notes that a 12-byte nonce aligns with the common 96-bit GCM IV recommendation, but still requires expiry and replay cache for production.
+
+10.10 Token Format
+
+Use compact binary token format internally, encoded as base64url.
+
+Suggested layout:
+
+magic      2 bytes   "FL"
+version    1 byte
+alg         1 byte
+keyIDLen    1 byte
+keyID       variable
+nonce       12 or 24 bytes
+ciphertext  variable
+tag         included by AEAD
+
+Public string format:
+
+fl1.<base64url(binary)>
+
+Rules:
+
+No standard base64 with + and /.
+
+Use raw URL encoding.
+
+Reject unknown magic.
+
+Reject unsupported version.
+
+Reject unsupported algorithm.
+
+Reject unknown key ID.
+
+Reject oversized token before decrypting.
+
+Maximum token size must be bounded.
+
+10.11 Associated Data
+
+AEAD associated data must bind the token to context.
+
+Associated data:
+
+falafel-auth-v1
+profile=<profile>
+purpose=<purpose>
+audience=<audience>
+key_id=<kid>
+
+This prevents token swapping across profiles or endpoints.
+
+Example:
+
+A token sealed for:
+
+profile=telebridge
+purpose=telebridge_stream
+audience=relay-001
+
+must not open under:
+
+profile=cdn_finalizer
+purpose=cdn_finalizer_stream
+audience=finalizer-prod-1
+10.12 Nonce Generation
+
+Nonce requirements:
+
+Cryptographically random.
+
+Unique per key.
+
+12 bytes for AES-GCM.
+
+24 bytes for XChaCha20-Poly1305.
+
+Do not derive nonce from timestamp alone.
+
+Do not use session ID as nonce.
+
+Do not reuse nonce with same key.
+
+Function:
+
+func NewNonce(size int) ([]byte, error)
+
+For session IDs, use a separate random ID:
+
+func NewSessionID() string
+
+For replay IDs, use:
+
+func NewNonceID() string
+
+A NonceID may be independent from AEAD nonce to support replay-cache-friendly identifiers.
+
+10.13 Expiry and Clock
+
+Every remote route token must include:
+
+IssuedAt
+
+ExpiresAt
+
+NonceID
+
+Default TTLs:
+
+bootstrap ticket: 30s
+stream route token: 30s
+diagnostic token: 10s
+long-lived control token: not allowed in MVP
+
+Clock skew:
+
+default: ±10s
+
+Open rules:
+
+Reject if now > ExpiresAt.
+
+Reject if IssuedAt > now + skew.
+
+Reject if ExpiresAt - IssuedAt exceeds maximum allowed TTL.
+
+Reject if ExpiresAt <= IssuedAt.
+
+This prevents operators from accidentally minting reusable long-lived stream tokens.
+
+10.14 Replay Cache
+
+Replay cache is mandatory on remote relays, Workers with state, and finalizers.
+
+Interface:
+
+type ReplayCache interface {
+    SeenOrStore(ctx context.Context, namespace string, nonceID string, expiresAt time.Time) (seen bool, err error)
+}
+
+Namespace format:
+
+<profile>/<purpose>/<audience>/<key_id>
+
+Example:
+
+telebridge/telebridge_stream/relay-001/k1
+cdn_finalizer/cdn_finalizer_stream/finalizer-prod-1/k1
+
+Memory implementation:
+
+type MemoryReplayCache struct {
+    mu      sync.Mutex
+    entries map[string]time.Time
+    maxEntries int
+}
+
+Rules:
+
+Bounded size.
+
+TTL cleanup.
+
+Reject duplicate.
+
+Fail closed if replay cache errors in production.
+
+Allow fail-open only in explicit development mode.
+
+TeleBridge’s roadmap explicitly requires route token verification, replay cache, and TCP egress allowlist as a separate implementation phase.
+
+10.15 Replay Cache Backends
+
+Supported backends:
+
+memory
+redis
+noop-dev-only
+
+memory:
+
+Default for single-instance MVP.
+
+redis:
+
+Required for multi-instance relay/finalizer deployments.
+
+noop-dev-only:
+
+Allowed only in test/dev mode.
+
+Must fail if production mode is enabled.
+
+Configuration:
+
+replay:
+  backend: memory
+  window: 2m
+  max_entries: 100000
+  fail_closed: true
+10.16 Profile-Specific Envelope Semantics
+10.16.1 Postchiha
+
+Postchiha keeps its existing two-layer envelope.
+
+Do not replace it with generic RouteMeta.
+
+Postchiha’s outer envelope and inner envelope have different privacy roles. The outer layer allows route handling without exposing the final target. The inner layer is intended for the finalizer.
+
+Allowed shared reuse:
+
+AEAD primitive.
+
+Keyring.
+
+Replay cache.
+
+Redaction helpers.
+
+Forbidden:
+
+Flattening target host into the outer envelope.
+
+Merging outer and inner secrets.
+
+Changing envelope format without regression tests.
+
+10.16.2 mhr_bridge
+
+mhr_bridge has several auth surfaces:
+
+Apps Script auth_key.
+
+Worker secret.
+
+Bootstrap ticket.
+
+Worker stream route token.
+
+Legacy GAS request payload auth.
+
+The mhr-cfw auth_key model must remain authentic. Apps Script code expects a shared secret. This should not be silently replaced with the new binary route token unless the Apps Script deployment is also updated.
+
+For legacy GAS:
+
+Keep compatibility with auth_key.
+
+For Worker stream:
+
+Use shared RouteMeta token or MHRRouteMeta.
+
+For bootstrap:
+
+Use short-lived bootstrap ticket.
+
+For direct Google mode:
+
+No route token is required unless a remote Worker/finalizer is involved.
+
+The mhr guide shows auth_key, script_id, google_ip, front_domain, listen_port, socks5_port, and verify_ssl as core config concepts. Those must remain visible in the profile instead of being buried behind a generic auth layer.
+
+10.16.3 cdn_finalizer
+
+cdn_finalizer uses route token metadata:
+
+type CDNRouteMeta struct {
+    Version     int
+    SessionID   string
+    TargetHost  string
+    TargetPort  int
+    FinalizerID string
+    IssuedAt    int64
+    ExpiresAt   int64
+    NonceID     string
+    KeyID       string
+}
+
+It may use generic RouteMeta if fields match.
+
+Server-side finalizer must enforce:
+
+Auth.
+
+Replay.
+
+Audience/finalizer ID.
+
+Policy.
+
+10.16.4 TeleBridge
+
+TeleBridge uses route token metadata:
+
+type TeleBridgeRouteMeta struct {
+    Version    int
+    SessionID  string
+    TargetHost string
+    TargetPort int
+    ClientID   string
+    IssuedAt   int64
+    ExpiresAt  int64
+    NonceID    string
+    KeyID      string
+}
+
+Payload remains opaque.
+
+The TeleBridge design explicitly says only metadata should be protected, while the Telegram payload itself remains an opaque stream.
+
+10.17 Policy Engine
+
+The policy engine lives in:
+
+internal/policy
+
+Target policy interface:
+
+type TargetPolicy interface {
+    Check(ctx context.Context, target Target) error
+}
+
+Target:
+
+type Target struct {
+    Host string
+    Port int
+    Profile string
+    Purpose string
+}
+
+Policy config:
+
+type Config struct {
+    AllowPorts []int
+    AllowDomains []string
+    AllowDomainSuffixes []string
+    AllowCIDRs []string
+
+    DenyPrivateRanges bool
+    DenyLoopback bool
+    DenyLinkLocal bool
+    DenyMulticast bool
+
+    ResolveDomains bool
+}
+
+Default:
+
+Deny private ranges.
+
+Deny loopback.
+
+Deny link-local.
+
+Deny multicast.
+
+Allow only configured ports.
+
+The TeleBridge design states that relay egress must have policy and that a relay without allowlist and auth will eventually be abused.
+
+10.18 Client-Side vs Server-Side Policy
+
+Policy must exist on both sides.
+
+Client-side policy:
+
+Improves user feedback.
+
+Prevents accidental bad routes.
+
+Avoids wasting remote resources.
+
+Server-side policy:
+
+Prevents abuse.
+
+Prevents open proxy behavior.
+
+Protects finalizer/relay operator.
+
+Server-side policy is mandatory.
+
+Client-side policy is not sufficient.
+
+If client and server disagree, server wins.
+
+10.19 Open Proxy Prevention
+
+Every remote relay or finalizer must reject:
+
+Missing auth.
+
+Invalid token.
+
+Expired token.
+
+Replay token.
+
+Unknown key.
+
+Wrong audience.
+
+Malformed target.
+
+Disallowed port.
+
+Private IP target by default.
+
+Loopback target by default.
+
+Link-local target by default.
+
+Unsupported purpose.
+
+Unsupported profile.
+
+No production remote component may run with auth disabled.
+
+Development no-auth mode must be build-tagged or guarded by explicit dev_mode: true, and must fail if public bind is enabled.
+
+10.20 Domain Resolution Policy
+
+Domain policy is subtle.
+
+The client may send a domain target.
+
+The relay/finalizer may resolve it.
+
+This can be abused if resolution returns private IPs.
+
+Rules:
+
+If ResolveDomains is true, resolve before egress.
+
+After resolution, apply CIDR/private/loopback/link-local checks.
+
+Do not rely only on the textual domain allowlist.
+
+Cache DNS results carefully.
+
+Do not log full resolved IPs by default if target redaction is enabled.
+
+For Telegram policy, prefer allowlisted known Telegram DC domains/IP ranges where practical.
+
+10.21 Port Policy
+
+Port policy must be explicit.
+
+Default general stream profile:
+
+allow_ports: [80, 443]
+
+TeleBridge Telegram mode:
+
+allow_ports: [80, 443, 5222]
+
+Diagnostics/echo test:
+
+Use a configured test port only.
+
+Never allow 1-65535 by default.
+
+If the operator explicitly allows all ports, GUI and CLI must show a warning.
+
+10.22 Redaction Layer
+
+Create:
+
+internal/redact
+
+Functions:
+
+func Secret(s string) string
+func Token(s string) string
+func ScriptID(s string) string
+func TargetHost(host string) string
+func EndpointURL(url string) string
+func KeyID(kid string) string
+
+Rules:
+
+Raw secret → never.
+
+Token → first 6 and last 4 only, or hash.
+
+Script ID → prefix…suffix.
+
+Target host → hash by default.
+
+Endpoint name → allowed.
+
+Endpoint URL → sanitized.
+
+The mhr guide’s habit of masking script IDs should be carried forward to the whole system.
+
+10.23 Error Model
+
+Auth errors:
+
+var (
+    ErrTokenMalformed = errors.New("auth: token malformed")
+    ErrTokenUnsupported = errors.New("auth: token unsupported")
+    ErrTokenExpired = errors.New("auth: token expired")
+    ErrTokenNotYetValid = errors.New("auth: token not yet valid")
+    ErrTokenReplay = errors.New("auth: replay detected")
+    ErrUnknownKey = errors.New("auth: unknown key")
+    ErrWrongAudience = errors.New("auth: wrong audience")
+    ErrWrongPurpose = errors.New("auth: wrong purpose")
+    ErrDecryptFailed = errors.New("auth: decrypt failed")
+)
+
+Policy errors:
+
+var (
+    ErrTargetMalformed = errors.New("policy: target malformed")
+    ErrPortDenied = errors.New("policy: port denied")
+    ErrDomainDenied = errors.New("policy: domain denied")
+    ErrCIDRDenied = errors.New("policy: cidr denied")
+    ErrPrivateRangeDenied = errors.New("policy: private range denied")
+    ErrLoopbackDenied = errors.New("policy: loopback denied")
+    ErrLinkLocalDenied = errors.New("policy: link-local denied")
+)
+
+Do not expose detailed internal auth errors to unauthenticated remote clients.
+
+Remote response should say:
+
+401 unauthorized
+403 forbidden
+409 replay
+
+Detailed reason goes only into sanitized internal logs.
+
+10.24 HTTP Status Mapping
+
+For remote relay/finalizer handlers:
+
+400 Bad Request            malformed token/target
+401 Unauthorized           missing/invalid/expired token
+403 Forbidden              policy denied or wrong audience
+409 Conflict               replay detected
+429 Too Many Requests      limit exceeded
+502 Bad Gateway            target dial failed
+503 Service Unavailable    relay/finalizer unavailable
+
+Do not leak target name, policy details, key ID validity, or route metadata in response body.
+
+10.25 Token Validation Order
+
+Use a safe validation order:
+
+Check token size.
+Parse token header.
+Check supported version/algorithm.
+Check key ID exists.
+Build associated data.
+AEAD open.
+Decode metadata.
+Check purpose.
+Check audience.
+Check time validity.
+Check TTL maximum.
+Check replay.
+Check policy.
+
+Replay check happens after successful decrypt and time validation.
+
+Policy check happens after auth and replay.
+
+10.26 Constant-Time Checks
+
+Use constant-time comparison for:
+
+MAC-like legacy auth values.
+
+Static shared secret checks.
+
+HMAC values.
+
+Do not use constant-time comparison for public key IDs or non-secret strings.
+
+Apps Script compatibility may require simple shared-secret comparison on the server side. Where possible, use constant-time comparison there too.
+
+10.27 mhr_bridge Auth Details
+
+mhr_bridge has to preserve mhr compatibility.
+
+Legacy GAS request:
+
+{
+  "auth_key": "...",
+  "method": "GET",
+  "url": "...",
+  "headers": {},
+  "body": ""
+}
+
+Worker bootstrap request:
+
+X-Falafel-MHR-Auth: <short-lived or HMAC-style auth>
+X-Falafel-MHR-Key-ID: k1
+
+Worker stream request:
+
+X-Falafel-Route: <sealed route token>
+X-Falafel-Key-ID: k1
+X-Falafel-Wire: mhr_fused_v1
+
+Rules:
+
+Legacy GAS auth remains compatible.
+
+Worker stream uses route token.
+
+Bootstrap tickets are short-lived.
+
+Deployment IDs are masked.
+
+Script pool cooldown must not log raw script ID.
+
+The mhr guide also explains that Apps Script cannot carry non-HTTP protocols like MTProto, IMAP, SSH, and raw TCP as real streams; this is why stream auth belongs to Worker/TeleBridge/finalizer paths, not legacy GAS JSON.
+
+10.28 cdn_finalizer Auth Details
+
+cdn_finalizer uses cdn_finalizer_stream purpose.
+
+Associated data:
+
+profile=cdn_finalizer
+purpose=cdn_finalizer_stream
+audience=<finalizer_id>
+
+Required metadata:
+
+Session ID.
+
+Target host.
+
+Target port.
+
+Finalizer ID.
+
+IssuedAt.
+
+ExpiresAt.
+
+NonceID.
+
+KeyID.
+
+Server checks:
+
+Token opens.
+
+Audience matches local finalizer ID.
+
+Replay not seen.
+
+Target policy passes.
+
+Only then dial target.
+
+10.29 TeleBridge Auth Details
+
+TeleBridge uses telebridge_stream purpose.
+
+Associated data:
+
+profile=telebridge
+purpose=telebridge_stream
+audience=<relay_id>
+
+Required metadata:
+
+Session ID.
+
+Target host.
+
+Target port.
+
+Client ID.
+
+IssuedAt.
+
+ExpiresAt.
+
+NonceID.
+
+KeyID.
+
+Server checks:
+
+Token opens.
+
+Relay ID matches.
+
+Replay not seen.
+
+Target mode policy passes.
+
+Target egress allowed.
+
+For Telegram mode, default allowed ports are 80, 443, and 5222, matching the TeleBridge design’s target policy recommendation.
+
+10.30 Postchiha Auth Details
+
+Postchiha remains special.
+
+It should not be flattened into RouteMeta.
+
+Preservation rules:
+
+Outer secret remains separate from inner secret.
+
+Outer envelope stays route-oriented.
+
+Inner envelope stays finalizer-oriented.
+
+Replay behavior remains profile-specific until tests prove a safe migration.
+
+If internal/auth primitives are adopted later, they must be adopted under the Postchiha envelope contract, not instead of it.
+
+Regression tests must prove:
+
+Outer envelope does not expose final target.
+
+Inner envelope still reaches finalizer only.
+
+Replay semantics are unchanged.
+
+Frame format is unchanged.
+
+10.31 Logging and Events
+
+All auth/policy components must emit sanitized events.
+
+Allowed:
+
+Profile.
+
+Purpose.
+
+Audience.
+
+Key ID.
+
+Token version.
+
+Error class.
+
+Port.
+
+Endpoint name.
+
+Session ID.
+
+Denied:
+
+Raw token.
+
+Raw secret.
+
+Payload.
+
+Full target host by default.
+
+Apps Script full deployment ID.
+
+Full endpoint URL by default.
+
+Example event:
+
+{
+  "component": "auth",
+  "profile": "telebridge",
+  "purpose": "telebridge_stream",
+  "audience": "relay-001",
+  "key_id": "k1",
+  "error_class": "replay_detected"
+}
+10.32 Metrics
+
+Shared metrics:
+
+auth_token_open_total
+auth_token_open_fail_total
+auth_token_expired_total
+auth_token_replay_total
+auth_unknown_key_total
+auth_wrong_audience_total
+policy_check_total
+policy_reject_total
+policy_private_reject_total
+policy_loopback_reject_total
+policy_port_reject_total
+
+Labels:
+
+profile
+purpose
+audience
+error_class
+
+Do not use target host as a metric label.
+
+That creates high-cardinality leakage.
+
+10.33 Configuration
+
+Shared auth config:
+
+auth:
+  key_id: k1
+  key_env: FALAFEL_SECRET
+  algorithm: aes_256_gcm
+  token_ttl: 30s
+  clock_skew: 10s
+
+Keyring config:
+
+auth:
+  active_key_id: k2
+  keys:
+    - id: k1
+      env: FALAFEL_SECRET_OLD
+      not_before: "2026-01-01T00:00:00Z"
+      not_after: "2026-06-01T00:00:00Z"
+      usage: ["open"]
+    - id: k2
+      env: FALAFEL_SECRET_NEW
+      not_before: "2026-05-01T00:00:00Z"
+      not_after: "2026-12-01T00:00:00Z"
+      usage: ["seal", "open"]
+
+Replay config:
+
+replay:
+  backend: memory
+  window: 2m
+  max_entries: 100000
+  fail_closed: true
+
+Policy config:
+
+policy:
+  allow_ports: [80, 443, 5222]
+  deny_private_ranges: true
+  deny_loopback: true
+  deny_link_local: true
+  deny_multicast: true
+10.34 Key Rotation
+
+Rotation procedure:
+
+Add new key with usage: ["seal", "open"].
+Keep old key with usage: ["open"].
+Deploy clients and relays/finalizers.
+Wait at least maximum token TTL plus clock skew.
+Remove old key.
+Confirm no unknown-key failures.
+
+Do not rotate by replacing the env var under the same key ID.
+
+Key ID must change.
+
+This avoids ambiguity during multi-component rollout.
+
+10.35 Development Mode
+
+Development mode may relax selected checks only locally.
+
+Allowed dev relaxations:
+
+No replay cache for unit tests.
+
+Insecure TLS for explicit local fake servers.
+
+Short fixed keys for deterministic test vectors.
+
+Verbose target logging for local tests.
+
+Forbidden even in dev unless build-tagged:
+
+Public unauthenticated relay.
+
+Public no-auth finalizer.
+
+Long-lived reusable route tokens.
+
+Raw secret logging.
+
+Production config must fail if dev-only settings are present.
+
+10.36 Implementation Phases
+Phase 10.1 — Shared Redaction
+
+Implement internal/redact.
+
+Use it immediately in logs.
+
+Phase 10.2 — Keyring
+
+Implement key loading, active key selection, and usage restrictions.
+
+Phase 10.3 — AEAD Codec
+
+Implement AES-256-GCM route codec with associated data.
+
+Add test vectors.
+
+Phase 10.4 — Replay Cache
+
+Implement memory replay cache.
+
+Add Redis interface later.
+
+Phase 10.5 — Policy Engine
+
+Implement port, domain, CIDR, private range, loopback, and link-local policy.
+
+Phase 10.6 — cdn_finalizer Integration
+
+Use shared codec and policy in cdn_finalizer.
+
+Phase 10.7 — TeleBridge Integration
+
+Use shared codec and policy in TeleBridge.
+
+Phase 10.8 — mhr_bridge Worker Integration
+
+Use shared codec for Worker stream and bootstrap tickets.
+
+Keep legacy GAS auth compatible.
+
+Phase 10.9 — Postchiha Review
+
+Evaluate whether shared primitives can improve Postchiha without changing envelope semantics.
+
+No forced migration.
+
+10.37 Developer Tasks
+
+Task 10.1: Create internal/redact.
+
+Acceptance:
+
+Secret, token, script ID, endpoint URL, and target redaction functions exist.
+
+Task 10.2: Create internal/auth.Keyring.
+
+Acceptance:
+
+Active key and previous keys load from env refs.
+
+Task 10.3: Implement AEAD token codec.
+
+Acceptance:
+
+Seal/open works with associated data.
+
+Task 10.4: Implement token header format.
+
+Acceptance:
+
+Unsupported version, algorithm, oversized token, and unknown key fail safely.
+
+Task 10.5: Implement route metadata validation.
+
+Acceptance:
+
+Purpose, audience, time, TTL, key ID, and nonce are checked.
+
+Task 10.6: Implement memory replay cache.
+
+Acceptance:
+
+Duplicate nonce rejects.
+
+Expired entries are purged.
+
+Max entries enforced.
+
+Task 10.7: Implement internal/policy.
+
+Acceptance:
+
+Ports, CIDRs, private ranges, loopback, link-local, and domain suffixes work.
+
+Task 10.8: Integrate with cdn_finalizer.
+
+Acceptance:
+
+Finalizer rejects missing, invalid, expired, replayed, and wrong-audience tokens.
+
+Task 10.9: Integrate with TeleBridge.
+
+Acceptance:
+
+Relay rejects missing, invalid, expired, replayed, wrong-purpose, and disallowed targets.
+
+Task 10.10: Integrate with mhr_bridge Worker stream.
+
+Acceptance:
+
+Worker stream route token uses shared codec.
+
+Task 10.11: Preserve mhr legacy GAS auth.
+
+Acceptance:
+
+Existing auth_key Apps Script compatibility remains.
+
+Task 10.12: Add key rotation tests.
+
+Acceptance:
+
+Old key opens but does not seal.
+
+New key seals and opens.
+
+Expired key rejects.
+
+Task 10.13: Add redaction tests.
+
+Acceptance:
+
+No auth test log contains raw secret, route token, or full script ID.
+
+10.38 Required Unit Tests
+
+Auth codec tests:
+
+Valid token opens.
+
+Tampered token rejects.
+
+Wrong associated data rejects.
+
+Unknown key ID rejects.
+
+Wrong purpose rejects.
+
+Wrong audience rejects.
+
+Expired token rejects.
+
+Future token rejects.
+
+Excessive TTL rejects.
+
+Oversized token rejects.
+
+Unsupported version rejects.
+
+Unsupported algorithm rejects.
+
+Replay tests:
+
+First nonce stores.
+
+Second nonce rejects.
+
+Expired nonce purges.
+
+Max entries enforced.
+
+Namespace separation works.
+
+Policy tests:
+
+Allowed port passes.
+
+Denied port rejects.
+
+Private IP rejects.
+
+Loopback rejects.
+
+Link-local rejects.
+
+Multicast rejects.
+
+Allowed CIDR passes.
+
+Denied CIDR rejects.
+
+Allowed domain suffix passes.
+
+Resolved private IP rejects.
+
+Redaction tests:
+
+Secret fully redacted.
+
+Token partially redacted.
+
+Script ID masked.
+
+Target host hashed.
+
+Endpoint URL sanitized.
+
+10.39 Required Integration Tests
+
+cdn_finalizer:
+
+Valid route token opens stream.
+
+Expired token rejected.
+
+Replay token rejected.
+
+Wrong audience rejected.
+
+Private target rejected.
+
+Disallowed port rejected.
+
+TeleBridge:
+
+Valid token opens relay stream.
+
+Wrong purpose rejected.
+
+Replay rejected.
+
+Telegram-mode port policy works.
+
+mhr_bridge:
+
+Legacy GAS still accepts compatible auth_key.
+
+Worker stream uses route token.
+
+Bootstrap ticket expires.
+
+Replay ticket rejected.
+
+Postchiha:
+
+Existing envelope tests still pass.
+
+Outer/inner secret separation still preserved.
+
+No generic route-token migration breaks frame format.
+
+10.40 Required Security Tests
+
+Raw secret absent from logs.
+
+Route token absent from logs.
+
+Payload absent from logs.
+
+Full target hidden when configured.
+
+Full script ID hidden.
+
+No production config with replay disabled.
+
+No production config with auth disabled.
+
+No production config with insecure TLS unless explicitly allowed by profile-specific dev flag.
+
+Relay cannot be used without token.
+
+Finalizer cannot be used without token.
+
+Worker stream cannot be used without token or valid legacy auth.
+
+10.41 Non-Goals of This Chapter
+
+Do not redesign Postchiha envelope.
+
+Do not replace mhr Apps Script auth_key compatibility.
+
+Do not implement full PKI.
+
+Do not implement OAuth.
+
+Do not add user accounts.
+
+Do not add centralized auth server.
+
+Do not encrypt all payload streams by default.
+
+Do not put crypto into the gateway.
+
+Do not put destination policy into the local gateway as the only enforcement point.
+
+Do not allow public unauthenticated relays.
+
+10.42 Review Checklist
+
+Before Chapter 11 starts:
+
+internal/auth exists.
+
+internal/policy exists.
+
+internal/redact exists.
+
+AEAD route codec works.
+
+Keyring works.
+
+Replay cache works.
+
+Policy engine works.
+
+cdn_finalizer uses shared auth/policy.
+
+TeleBridge uses shared auth/policy.
+
+mhr_bridge Worker stream uses shared auth where appropriate.
+
+mhr legacy GAS auth remains compatible.
+
+Postchiha envelope remains unchanged.
+
+Logs are sanitized.
+
+Tests prove token expiry and replay rejection.
+
+Tests prove open-proxy prevention.
+
+10.43 Chapter 10 Final Decision
+
+Falafel will use shared security primitives, not forced shared envelope semantics.
+
+internal/auth provides keyring, AEAD token codec, token validation, replay cache, and key rotation.
+
+internal/policy provides destination policy and open-proxy prevention.
+
+internal/redact provides consistent log and GUI sanitization.
+
+postchiha keeps its two-layer envelope.
+
+mhr_bridge keeps legacy Apps Script auth_key compatibility while using route tokens for Worker stream paths.
+
+cdn_finalizer uses route tokens for finalizer egress.
+
+TeleBridge uses route tokens for opaque stream relay.
+
+Every remote stream-capable component must enforce auth, replay protection, and destination policy server-side.
+
+The next chapter should define observability, logging, health, diagnostics, metrics, event sinks, and GUI-visible runtime status across all profiles.

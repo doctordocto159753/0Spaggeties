@@ -1,0 +1,39 @@
+server:
+  listen: "127.0.0.1:8080"
+  public_url: "https://front.example.ir"
+  finalizer_id: "finalizer-prod-1"
+  stream_path: "/stream"
+  health_path: "/health"
+  metrics_path: "/metrics"
+
+auth:
+  key_id: "k1"
+  key_env: "FALAFEL_CDN_FINALIZER_SECRET"
+  token_ttl: "30s"
+  clock_skew: "10s"
+
+replay:
+  enabled: true
+  backend: memory
+  window: "120s"
+  max_entries: 100000
+
+policy:
+  allow_ports: [80, 443, 5222]
+  deny_private_ranges: true
+  deny_loopback: true
+  deny_link_local: true
+  deny_multicast: true
+
+limits:
+  max_concurrent_sessions: 1024
+  idle_timeout: "180s"
+  max_session_duration: "900s"
+  dial_timeout: "8s"
+
+logging:
+  level: info
+  hide_target: true
+
+metrics:
+  enabled: true

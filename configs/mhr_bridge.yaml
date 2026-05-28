@@ -1,0 +1,36 @@
+active_profile: mhr_bridge
+base:
+  listen_host: 127.0.0.1
+  listen_port: 10811
+profiles:
+  mhr_bridge:
+    base:
+      mode: bootstrap_worker
+      google_ip: 142.250.190.14
+      front_domain: www.google.com
+      gas_host: script.google.com
+      script_ids:
+        - AKfycbx-change-me
+      auth_key_env: FALAFEL_MHR_AUTH_KEY
+      direct_hosts:
+        - www.google.com
+        - youtube.com
+      sni_hosts:
+        - www.google.com
+        - mail.google.com
+      worker_secret_env: FALAFEL_MHR_WORKER_SECRET
+      worker_endpoints:
+        - name: mhr-worker-primary
+          edge_url: https://worker.example/stream
+    advanced:
+      enabled: true
+      worker_strategy: health_aware
+      request_timeout: 30s
+      connect_timeout: 15s
+      verify_ssl: true
+      script_cooldown_429: 10m
+      script_cooldown_timeout: 30s
+      deny_private_ip: true
+      deny_loopback: true
+      transport:
+        stream_copy_buffer_kb: 64

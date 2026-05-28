@@ -1,0 +1,11 @@
+{
+  "name": "falafel-postchiha-edge-worker",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test route_id.test.mjs postchi_finalizer_env.test.mjs postchi_edge_inbound.test.mjs postchi_edge_log.test.mjs"
+  }
+}
